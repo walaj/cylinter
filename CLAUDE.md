@@ -12,17 +12,16 @@ less memory, run faster, and tolerate missing `seg/` and `mask/` inputs —
 
 ## Branches
 
-- `sync-upstream` — the working branch. Upstream master (v0.0.57, `cc3fec2`)
-  plus this fork's commits. Do new work here.
-- `master` — the old fork state (3 commits on a Dec-2024 upstream, left
-  mid-debug). Superseded by `sync-upstream`; kept until the owner decides to
-  replace it. Its useful changes were re-implemented on `sync-upstream`.
+- `master` — the only branch: upstream master (v0.0.57, `cc3fec2`) plus
+  this fork's commits.
 - Add the upstream remote on a fresh clone:
   `git remote add upstream https://github.com/labsyspharm/cylinter.git`
 
-Note: the old `master` contains *no* memory optimizations. If an older
-memory-optimized copy turns up on another machine, diff it against
-`sync-upstream` and port anything not already covered.
+History note: before Dec 2026 `master` was an older fork state (last commit
+`505db38`: 3 commits on a Dec-2024 upstream, no memory optimizations). Its
+useful changes were re-implemented here and it was replaced. If an older
+memory-optimized copy turns up on another machine, diff it against `master`
+and port anything not already covered.
 
 ## Environment
 
@@ -92,7 +91,7 @@ Helpers added by this fork (prefer them over re-implementing):
 `upscale_mask` / `sample_mask` (pixel-exact match to `upscale`),
 `prune_outliers`.
 
-## What has been done on `sync-upstream`
+## What has been done
 
 - Seg/mask optional; config file may live outside the input folder; old
   configs without `xCoordinateCol`/`yCoordinateCol`/`pixelSize` load.
@@ -123,8 +122,7 @@ Helpers added by this fork (prefer them over re-implementing):
   frequencyStats, and selectROIs' plotting stage (its remaining peak).
 - Pre-existing upstream issue left alone: undefined name `trans` in
   `utils.triangulate_ellipse`.
-- Owner decisions pending: replace `master` with `sync-upstream`? Offer
-  the bug fixes to upstream as a PR?
+- Owner decision pending: offer the bug fixes to upstream as a PR?
 
 ## Conventions
 
