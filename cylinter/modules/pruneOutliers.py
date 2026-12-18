@@ -26,7 +26,7 @@ from qtpy.QtCore import QTimer
 
 from ..utils import (
     input_check, read_markers, marker_channel_number, sort_qc_report, 
-    single_channel_pyramid, get_filepath, reorganize_dfcolumns, read_segmentation, remove_layer
+    single_channel_pyramid, get_filepath, reorganize_dfcolumns, read_segmentation, remove_layer, prune_outliers
 )
 
 import matplotlib
@@ -233,21 +233,17 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
 
             channel = abx_channels[marker_index]
 
-            # update dfTrim to dfTest
-            if dfTest is not None:
-                dfTest.to_parquet(os.path.join(pruning_dir, 'dfTrim.parquet'))
-            
-            # read trimmed dataframe
-            dfTrim = pd.read_parquet(
-                os.path.join(pruning_dir, 'dfTrim.parquet')
-            )
+            # the dataframe trimmed with the cutoffs just applied (dfTest)
+            # becomes the input for the next channel; it is handed over
+            # in memory rather than via a parquet file on disk
+            next_dfTrim = dfTest if dfTest is not None else dfTrim
 
             # restore dfTest back to None before running next marker 
             dfTest = None
             
             initial_callback = False
             callback(
-                self, viewer, channel, dfTrim, data, initial_callback,
+                self, viewer, channel, next_dfTrim, data, initial_callback,
                 percentiles_widget, percentiles_layout, arbitrary_widget,
                 arbitrary_layout, plot_widget, plot_layout, pruning_dir, 
                 plot_dir, qc_report, report_path 
@@ -325,57 +321,14 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
             ###################################################################
             # plot trimmed signal distributions
 
-            # create a copy of dfTrim for testing cutoffs
-            dfTest = dfTrim.copy()
-
-            # create lists of indices removed according
-            # to lower and upper cutoffs (used for data viz in Napari)
-            total_low_idxs = []
-            total_high_idxs = []
-
-            # apply current percentile cutoffs to individual samples
-            for sample in natsorted(dfTest['Sample'].unique()):
-
-                # drop cells < lower cutoff and > than upper cutoff
-                indices_to_drop = []
-
-                sample_channel_data = dfTest[
-                    dfTest['Sample'] == sample][channel]
-
-                low_drop_idxs = sample_channel_data.index[
-                    sample_channel_data < np.percentile(
-                        sample_channel_data, lower_cutoff)]
-                indices_to_drop.extend(low_drop_idxs)
-
-                high_drop_idxs = sample_channel_data.index[
-                    sample_channel_data > np.percentile(
-                        sample_channel_data, upper_cutoff)]
-                indices_to_drop.extend(high_drop_idxs)
-
-                dfTest.drop(
-                    labels=set(indices_to_drop), axis=0, 
-                    inplace=True, errors='raise'
-                )
-
-                # rescale residual signal intensities
-                trimmed_data = dfTest[dfTest['Sample'] == sample][channel]
-
-                scaler = (
-                    MinMaxScaler(feature_range=(0, 1), copy=True)
-                    .fit(trimmed_data.values.reshape(-1, 1)))
-                rescaled_data = scaler.transform(
-                    trimmed_data.values.reshape(-1, 1)
-                )
-                rescaled_data = pd.DataFrame(
-                    data=rescaled_data, index=trimmed_data.index
-                ).rename(columns={0: channel})
-
-                # update residual signal intensities
-                dfTest.update(rescaled_data)
-
-                # update lists of total indices
-                total_low_idxs.extend(low_drop_idxs)
-                total_high_idxs.extend(high_drop_idxs)
+            # apply current percentile cutoffs to individual samples and
+            # rescale residual signal intensities; also returns the indices
+            # removed by the lower and upper cutoffs (used for data viz
+            # in Napari)
+            dfTest, total_low_idxs, total_high_idxs = prune_outliers(
+                dfTrim, [(channel, lower_cutoff, upper_cutoff)],
+                return_dropped=True
+            )
 
             # melt trimmed and rescaled dfTest
             dfTest_channel = dfTest[
@@ -615,8 +568,6 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
 
         if channel in abx_channels:
         
-            dfTrim = data.copy()
-
             if channel in qc_report['pruneOutliers'].keys():
 
                 # apply subset of cutoffs to dfTrim
@@ -625,68 +576,17 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
                 )
                 
                 if subset_dict:
-                    for ch, (lower_cutoff, 
-                             upper_cutoff) in subset_dict.items():
-                        
-                        for sample in natsorted(dfTrim['Sample'].unique()):
-
-                            sample_channel_data = dfTrim[
-                                dfTrim['Sample'] == sample][ch]
-
-                            # drop cells < lower cutoff and > than upper cutoff
-                            indices_to_drop = []
-
-                            indices_to_drop.extend(
-                                sample_channel_data.index[
-                                    sample_channel_data < np.percentile(
-                                        sample_channel_data,
-                                        qc_report['pruneOutliers'][ch][0])])
-
-                            indices_to_drop.extend(
-                                sample_channel_data.index[
-                                    sample_channel_data > np.percentile(
-                                        sample_channel_data,
-                                        qc_report['pruneOutliers'][ch][1])])
-
-                            dfTrim.drop(
-                                labels=set(indices_to_drop), axis=0,
-                                inplace=True, errors='raise'
-                            )
-
-                            # rescale pruned antibody signal intensities
-                            trimmed_data = dfTrim[
-                                dfTrim['Sample'] == sample][ch]
-
-                            scaler = (
-                                MinMaxScaler(feature_range=(0, 1), copy=True)
-                                .fit(trimmed_data.values.reshape(-1, 1)))
-                            rescaled_data = scaler.transform(
-                                trimmed_data.values.reshape(-1, 1))
-                            rescaled_data = pd.DataFrame(
-                                data=rescaled_data, index=trimmed_data.index,
-                            ).rename(columns={0: ch})
-
-                            dfTrim.update(rescaled_data)
+                    dfTrim = prune_outliers(
+                        data, [(ch, qc_report['pruneOutliers'][ch][0],
+                                qc_report['pruneOutliers'][ch][1])
+                               for ch in subset_dict]
+                    )
                 else:
                     # select the first marker to pass to the callback function
                     channel = abx_channels[0]
                     
                     # rescale first channel's signal intensities 0-1 per sample
-                    for sample in natsorted(dfTrim['Sample'].unique()):
-                        raw_channel_data = dfTrim[
-                            dfTrim['Sample'] == sample][channel]
-                        scaler = (
-                            MinMaxScaler(feature_range=(0, 1), copy=True)
-                            .fit(raw_channel_data.values.reshape(-1, 1)))
-                        rescaled_data = scaler.transform(
-                            raw_channel_data.values.reshape(-1, 1)
-                        )
-                        rescaled_data = pd.DataFrame(
-                            data=rescaled_data, index=raw_channel_data.index
-                        ).rename(columns={0: channel})
-                        dfTrim.update(rescaled_data)
-                
-                dfTrim.to_parquet(os.path.join(pruning_dir, 'dfTrim.parquet'))
+                    dfTrim = prune_outliers(data, [(channel, 0.0, 100.0)])
                 
                 initial_callback = False
                 callback(
@@ -828,8 +728,6 @@ def pruneOutliers(data, self, args):
     )
 
     # make a copy of the dataframe for serial redaction
-    dfTrim = data.copy()
-
     # ensure that all marker keys in QC report have valid values
     valid_keys = []
     for ch in abx_channels:
@@ -849,51 +747,12 @@ def pruneOutliers(data, self, args):
             # trim and rescale values of all pruneOutliers channels
             # in QC report whose index is less than that of 
             # first missing channel
-            for ch in abx_channels:
-                if abx_channels.index(ch) < abx_channels.index(
-                     first_missing_key):
-
-                    for sample in natsorted(dfTrim['Sample'].unique()):
-
-                        sample_channel_data = dfTrim[
-                            dfTrim['Sample'] == sample][ch]
-
-                        # drop cells < lower cutoff and > than upper cutoff
-                        indices_to_drop = []
-
-                        indices_to_drop.extend(
-                            sample_channel_data.index[
-                                sample_channel_data < np.percentile(
-                                    sample_channel_data,
-                                    qc_report['pruneOutliers'][ch][0])])
-
-                        indices_to_drop.extend(
-                            sample_channel_data.index[
-                                sample_channel_data > np.percentile(
-                                    sample_channel_data,
-                                    qc_report['pruneOutliers'][ch][1])])
-
-                        dfTrim.drop(
-                            labels=set(indices_to_drop), axis=0, inplace=True,
-                            errors='raise'
-                        )
-
-                        # rescale pruned antibody signal intensities
-                        trimmed_data = dfTrim[dfTrim['Sample'] == sample][ch]
-
-                        scaler = (
-                            MinMaxScaler(feature_range=(0, 1), copy=True)
-                            .fit(trimmed_data.values.reshape(-1, 1)))
-                        rescaled_data = scaler.transform(
-                            trimmed_data.values.reshape(-1, 1))
-                        rescaled_data = pd.DataFrame(
-                            data=rescaled_data, index=trimmed_data.index,
-                        ).rename(columns={0: ch})
-
-                        dfTrim.update(rescaled_data)
-
-            # save trimmed and rescaled dataframe
-            dfTrim.to_parquet(os.path.join(pruning_dir, 'dfTrim.parquet'))
+            dfTrim = prune_outliers(
+                data, [(ch, qc_report['pruneOutliers'][ch][0],
+                        qc_report['pruneOutliers'][ch][1])
+                       for ch in abx_channels[:abx_channels.index(
+                           first_missing_key)]]
+            )
 
             viewer.window.add_dock_widget(
                 percentiles_widget, name='Select Percentile Cutoffs',
@@ -973,41 +832,11 @@ def pruneOutliers(data, self, args):
                 f'{upperCutoff:.3f}) to {channel} channel.'
             )
 
-        for sample in natsorted(data['Sample'].unique()):
-
-            sample_channel_data = data[data['Sample'] == sample][channel]
-
-            # drop cells < lower cutoff and > than upper cutoff
-            indices_to_drop = []
-
-            indices_to_drop.extend(
-                sample_channel_data.index[
-                    sample_channel_data < np.percentile(
-                        sample_channel_data, lowerCutoff)])
-
-            indices_to_drop.extend(
-                sample_channel_data.index[
-                    sample_channel_data > np.percentile(
-                        sample_channel_data, upperCutoff)])
-
-            data.drop(
-                labels=set(indices_to_drop), axis=0, 
-                inplace=True, errors='raise'
-            )
-
-            # rescale trimmed antibody signal intensities
-            trimmed_data = data[data['Sample'] == sample][channel]
-
-            scaler = (
-                MinMaxScaler(feature_range=(0, 1), copy=True)
-                .fit(trimmed_data.values.reshape(-1, 1)))
-            rescaled_data = scaler.transform(
-                trimmed_data.values.reshape(-1, 1))
-            rescaled_data = pd.DataFrame(
-                data=rescaled_data, index=trimmed_data.index,
-            ).rename(columns={0: channel})
-
-            data.update(rescaled_data)
+    data = prune_outliers(
+        data, [(channel, qc_report['pruneOutliers'][channel][0],
+                qc_report['pruneOutliers'][channel][1])
+               for channel in abx_channels]
+    )
 
     ###########################################################################
     # prune outliers and rescale 0-1 per channel 

@@ -637,6 +637,94 @@ def remove_layer(viewer, name):
         viewer.layers.remove(viewer.layers[name])
 
 
+def prune_outliers(df, cutoffs, return_dropped=False, samples=None):
+    """Trim per-sample percentile outliers and rescale channels to 0-1.
+
+    cutoffs is an ordered list of (channel, lower_percentile,
+    upper_percentile). For each channel in turn, and for each sample, cells
+    whose signal lies below/above the sample's lower/upper percentile are
+    dropped and the signal of the remaining cells is min-max rescaled to
+    0-1. Channels are processed sequentially, so the percentiles of a channel
+    are computed on the cells that survived the preceding channels. Cutoffs
+    of (0, 100) drop nothing and only rescale. If samples is given, only
+    those samples are processed; cells of other samples are left untouched.
+
+    The input dataframe is not modified. Dropped cells are tracked with a
+    boolean mask and removed once at the end, and each channel is handled as
+    a single array; this gives the same result as dropping rows and updating
+    the dataframe for every channel/sample combination, which copies the
+    whole dataframe several times per combination.
+
+    Returns the pruned dataframe and, if return_dropped is True, the index
+    labels of the cells dropped by the lower and by the upper cutoffs.
+    """
+
+    from sklearn.preprocessing import MinMaxScaler
+
+    df = df.copy(deep=False)
+
+    # row positions of each sample, in natural sample order
+    sample_codes, sample_names = pd.factorize(df['Sample'])
+    sample_order = natsorted(range(len(sample_names)), key=lambda i: sample_names[i])
+    if samples is not None:
+        samples = set(samples)
+        sample_order = [i for i in sample_order if sample_names[i] in samples]
+    row_order = np.argsort(sample_codes, kind='stable')
+    boundaries = np.searchsorted(sample_codes[row_order], np.arange(len(sample_names) + 1))
+    sample_rows = [
+        row_order[boundaries[i]:boundaries[i + 1]] for i in sample_order
+    ]
+
+    alive = np.ones(len(df), dtype=bool)
+    low_dropped = []
+    high_dropped = []
+
+    for channel, lower, upper in cutoffs:
+
+        values = df[channel].to_numpy(copy=True)
+        if values.dtype.kind != 'f':
+            values = values.astype('float64')
+
+        for rows in sample_rows:
+
+            rows = rows[alive[rows]]
+            if rows.size == 0:
+                continue
+
+            sample_values = values[rows]
+            low = sample_values < np.percentile(sample_values, lower)
+            high = sample_values > np.percentile(sample_values, upper)
+            drop = low | high
+
+            alive[rows[drop]] = False
+            if return_dropped:
+                low_dropped.append(rows[low])
+                high_dropped.append(rows[high])
+
+            kept = rows[~drop]
+            if kept.size:
+                values[kept] = MinMaxScaler(
+                    feature_range=(0, 1), copy=True
+                ).fit_transform(values[kept].reshape(-1, 1)).ravel()
+
+        df[channel] = values
+
+    original_index = df.index
+
+    if not alive.all():
+        df = df[alive]
+
+    if return_dropped:
+        empty = np.array([], dtype=np.intp)
+        return (
+            df,
+            original_index[np.concatenate(low_dropped or [empty])],
+            original_index[np.concatenate(high_dropped or [empty])],
+        )
+
+    return df
+
+
 def matplotlib_warnings(fig):
     """suppress pyplot warning:
     MatplotlibDeprecationWarning: Toggling axes navigation

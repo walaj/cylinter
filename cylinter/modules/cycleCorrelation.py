@@ -458,46 +458,35 @@ def cycleCorrelation(data, self, args):
         data.columns[data.columns.str.contains(dna_moniker)]
     )
 
-    # compute DNA ratios
-    ratios = pd.DataFrame(
-        [np.log10((data[self.counterstainChannel] + 0.001) / (data[i] + 0.001))
-         for i in dna_cycles]).T
+    # Compute the log10 DNA ratio for the LAST imaging cycle only. This is
+    # the only ratio the module uses (for gating and plotting), so computing
+    # and melting the ratios of every cycle for every cell would just
+    # multiply memory use by the number of cycles.
+    ratio_names = {
+        i: f'{self.counterstainChannel}/{i}' for i in dna_cycles
+    }
+    last_ratio = natsorted(ratio_names.values())[-1]
+    last_dna_cycle = last_ratio.split('/')[1]
 
-    # compute ratios changes column headers, create new ratio column headers
-    unnamed_headers = [
-        i for i in ratios.columns if i.startswith('Unnamed')]
-    ratio_headers = [
-        f'{self.counterstainChannel}/{i}' for i in [j for j in dna_cycles[1:]]
-    ]
-    ratio_columns = dict(zip(unnamed_headers, ratio_headers))
-    ratio_columns[self.counterstainChannel] = (
-        f'{self.counterstainChannel}/{self.counterstainChannel}'
-    )
-    ratios.rename(columns=ratio_columns, inplace=True)
-    ratios['sample'] = data['Sample']
+    ratios_melt = pd.DataFrame({
+        'sample': data['Sample'],
+        'index': data.index,
+        'cycle': last_ratio,
+        'log10(ratio)': np.log10(
+            (data[self.counterstainChannel] + 0.001) /
+            (data[last_dna_cycle] + 0.001)
+        ),
+    }).reset_index(drop=True)
 
-    # melt ratios dataframe
-    ratios_melt = (
-        ratios
-        .reset_index()
-        .melt(id_vars=['sample', 'index'], var_name='cycle',
-              value_name='log10(ratio)'))
-
-    # convert sample and cycle columns to ordered categoricals
-    # and sort naturally on sample, cycle, and index
+    # sort naturally on sample, then on index
     ratios_melt['sample'] = pd.Categorical(
         ratios_melt['sample'], ordered=True, 
         categories=natsorted(ratios_melt['sample'].unique())
     )
-    ratios_melt['cycle'] = pd.Categorical(
-        ratios_melt['cycle'], ordered=True, 
-        categories=natsorted(ratios_melt['cycle'].unique())
-    )
-    ratios_melt = ratios_melt.sort_values(['sample', 'cycle', 'index'])
+    ratios_melt = ratios_melt.sort_values(['sample', 'index'])
 
-    # convert columns back to strings
+    # convert sample column back to strings
     ratios_melt['sample'] = ratios_melt['sample'].astype('str')
-    ratios_melt['cycle'] = ratios_melt['cycle'].astype('str')
 
     ##########################################################
     
@@ -682,48 +671,31 @@ def cycleCorrelation(data, self, args):
     print()
     logger.info('Plotting cycle correlation graphs')
     
-    # grab dna and sample columns of filtered dataframe
-    facet_input = data.loc[
-        :, data.columns.str.contains(f'{dna_moniker}|Sample')].copy()
-
-    # melt filtered dataframe
-    facet_per_cycle_melt = (
-        facet_input
-        .sample(frac=1.0)
-        .reset_index()
-        .melt(id_vars=['Sample', 'index'], var_name='cycle'))
-
-    # convert sample and cycle columns to ordered categorical
-    # with sorted catgories by natsorted
-    facet_per_cycle_melt['Sample'] = pd.Categorical(
-        facet_per_cycle_melt['Sample'], ordered=True,
-        categories=natsorted(
-            facet_per_cycle_melt['Sample'].unique()))
-    facet_per_cycle_melt['cycle'] = pd.Categorical(
-        facet_per_cycle_melt['cycle'], ordered=True,
-        categories=natsorted(
-            facet_per_cycle_melt['cycle'].unique()))
-
-    # sort melt on sample, cycle, and index
-    facet_per_cycle_melt = facet_per_cycle_melt.sort_values(
-        ['Sample', 'cycle', 'index'])
+    # The scatter plots are drawn straight from the dataframe columns (one
+    # facet per DNA cycle) rather than from a melted copy of the DNA columns
+    # holding (cells x cycles) rows.
+    facet_template = pd.DataFrame({
+        'cycle': pd.Categorical(dna_cycles, categories=dna_cycles, ordered=True)
+    })
+    counterstain_values = data[self.counterstainChannel]
 
     # plot dna intensity correlation per cycle
     fig, ax = plt.subplots(figsize=(5, 5))
 
     g = sns.FacetGrid(
-        facet_per_cycle_melt, col='cycle', col_wrap=5,
+        facet_template, col='cycle', col_wrap=5,
         sharex=True, sharey=False
     )
 
-    g.map(
-        lambda y, color: plt.scatter(
-            facet_per_cycle_melt['value'].loc[
-                facet_per_cycle_melt['cycle'] == self.counterstainChannel], y,
-            s=0.15, linewidth=0.0, marker='o', c='r'), 'value'
-    )
+    for cycle, facet_ax in g.axes_dict.items():
+        facet_ax.scatter(
+            counterstain_values, data[cycle],
+            s=0.15, linewidth=0.0, marker='o', c='r'
+        )
+    g.set_titles()
     g.set(xlabel=None)
     g.set(ylabel=None)
+    g.tight_layout()
     
     plt.savefig(
         os.path.join(plot_dir, 'correlation.png'), dpi=600, bbox_inches='tight'
@@ -734,31 +706,34 @@ def cycleCorrelation(data, self, args):
     fig, ax = plt.subplots(figsize=(5, 5))
 
     # build cmap
+    plot_samples = natsorted(data['Sample'].unique())
     cmap = categorical_cmap(
-        numUniqueSamples=len(facet_per_cycle_melt['Sample'].unique()),
+        numUniqueSamples=len(plot_samples),
         numCatagories=10, cmap='tab10', continuous=False
     )
 
-    sample_color_dict = dict(zip(
-        natsorted(facet_per_cycle_melt['Sample'].unique()), cmap.colors))
+    sample_color_dict = dict(zip(plot_samples, cmap.colors))
 
     g = sns.FacetGrid(
-        facet_per_cycle_melt, col='cycle', hue='Sample',
+        facet_template, col='cycle',
         col_wrap=5, sharex=True, sharey=False
     )
 
-    g.map(
-        lambda sam, y, color, **kwargs: plt.scatter(
-            facet_per_cycle_melt.loc[
-                (facet_per_cycle_melt['Sample'] == sam.unique()[0])
-                & (facet_per_cycle_melt['cycle'] == self.counterstainChannel),
-                'value'], y,
-            c=np.reshape(sample_color_dict[sam.unique()[0]], (-1, 3)),
-            s=0.15, linewidth=0.0, marker='o', **kwargs), 'Sample', 'value'
-    )
+    for sam in plot_samples:
+        sample_rows = data['Sample'] == sam
+        sample_counterstain = counterstain_values[sample_rows]
+        for cycle, facet_ax in g.axes_dict.items():
+            facet_ax.scatter(
+                sample_counterstain, data.loc[sample_rows, cycle],
+                c=np.reshape(sample_color_dict[sam], (-1, 3)),
+                s=0.15, linewidth=0.0, marker='o', label=sam
+            )
+    g.set_titles()
     g.set(xlabel=None)
     g.set(ylabel=None)
+    g.tight_layout()
     
+    plt.sca(g.axes.flat[-1])
     plt.legend(markerscale=10, bbox_to_anchor=(1.1, 1.05))
 
     plt.savefig(

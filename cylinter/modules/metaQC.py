@@ -7,6 +7,7 @@ import logging
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet
 
 import math
 from natsort import natsorted
@@ -41,7 +42,7 @@ from ..utils import (
     input_check, read_markers, matplotlib_warnings, categorical_cmap,
     SelectFromCollection, cluster_expression, marker_channel_number,
     single_channel_pyramid, get_filepath, reorganize_dfcolumns,
-    sort_qc_report
+    sort_qc_report, prune_outliers
 )
 
 logger = logging.getLogger(__name__)
@@ -111,14 +112,25 @@ def metaQC(data, self, args):
     modules = ['aggregateData', 'selectROIs', 'intensityFilter',
                'areaFilter', 'cycleCorrelation', 'pruneOutliers']
 
-    # build a dictionary of clean data returned by each module
-    module_dict = {}
-    for module_idx, module in enumerate(modules):
-        data = pd.read_parquet(
-            os.path.join(
-                self.outDir, f'checkpoints/{module}.parquet'))
-        module_dict[module_idx] = [module, data]
-    
+    # Checkpoints of these modules are read lazily and one at a time (see
+    # read_checkpoint below) rather than all being held in memory at once;
+    # only their row counts are needed up front.
+    def checkpoint_path(module):
+        return os.path.join(self.outDir, f'checkpoints/{module}.parquet')
+
+    def read_checkpoint(module, columns=None):
+        return pd.read_parquet(checkpoint_path(module), columns=columns)
+
+    module_sizes = {
+        module: pyarrow.parquet.read_metadata(
+            checkpoint_path(module)).num_rows
+        for module in modules
+    }
+
+    # The dataframe passed to this module is the output of the last
+    # redaction module (i.e. the content of its checkpoint), so it is used
+    # directly instead of being read from disk a second time.
+
     ###########################################################################
 
     if self.metaQC:
@@ -139,42 +151,40 @@ def metaQC(data, self, args):
         
         else:  # generate QCData
              
-            # loop over modules to get data redacted by each module (noisy)
-            for module_idx in [i for i in module_dict.keys()][:-1]:
-                
+            # loop over modules to get data redacted by each module (noisy):
+            # rows present after one module but absent after the next. Only
+            # two consecutive checkpoints are in memory at any time, and the
+            # second is read index-only.
+            noisy_parts = []
+            for module_idx in range(len(modules) - 1):
+
+                module, next_module = modules[module_idx:module_idx + 2]
+
+                module_data = read_checkpoint(module)
+                if module_idx == len(modules) - 2:
+                    next_index = data.index
+                else:
+                    next_index = read_checkpoint(next_module, columns=[]).index
+
                 # isolate redacted data
-                noise = module_dict[module_idx][1][
-                    ~module_dict[module_idx][1].index.isin(
-                        module_dict[module_idx + 1][1].index)].copy()
+                noise = module_data[~module_data.index.isin(next_index)].copy()
+                del module_data
 
                 # if noisy data exists, add a QC stage column
                 if not noise.empty:
-                    noise.loc[:, 'Filter'] = (
-                        module_dict[module_idx + 1][0])
+                    noise.loc[:, 'Filter'] = next_module
 
-                # append as new value to module_dict key
-                module_dict[module_idx + 1].append(noise)
+                # if negative ROI selection, include gated cells as noisy
+                # data; if postive ROI selection, don't count them as noisy
+                if self.delintMode or next_module != 'selectROIs':
+                    noisy_parts.append(noise)
+                del noise
 
             # combine noisy data from all modules into a single dataframe
-            if self.delintMode:
-                # if negative ROI selection, include gated cells as noisy data
-                noisyData = pd.DataFrame()
-                for module_idx, module in enumerate(modules):
-                    if len(module_dict[module_idx]) == 3:
-                        # number of dictionary value enteries should be 3:
-                        # module name, clean data, noisy data, if noisy data
-                        noisyData = pd.concat(
-                            [noisyData, module_dict[module_idx][2]], axis=0
-                        )
-            else:
-                # if postive ROI selection, don't count gated cells as noisy
-                noisyData = pd.DataFrame()
-                for module_idx, module in enumerate(modules):
-                    if len(module_dict[module_idx]) == 3:
-                        if not module == 'selectROIs':
-                            noisyData = pd.concat(
-                                [noisyData, module_dict[module_idx][2]], axis=0
-                            )
+            noisyData = pd.DataFrame()
+            for noise in noisy_parts:
+                noisyData = pd.concat([noisyData, noise], axis=0)
+            del noisy_parts
         
             if noisyData.empty:
                 logger.info(
@@ -188,20 +198,16 @@ def metaQC(data, self, args):
 
             # get raw version (untransformed, not rescaled) of data
             # from fully-redacted (clean) dataframe
-            first_module_idx = modules.index(modules[0])
-            last_module_idx = modules.index(modules[-1])
-
-            cleanDataRescaled = module_dict[last_module_idx][1]
-
-            cleanDataRaw = module_dict[first_module_idx][1][
-                module_dict[first_module_idx][1].index.isin(
-                    cleanDataRescaled.index)].copy()
+            cleanDataRaw = read_checkpoint(modules[0])
+            cleanDataRaw = cleanDataRaw[
+                cleanDataRaw.index.isin(data.index)].copy()
 
             # create QC_status column for selected clean data
             cleanDataRaw.loc[:, 'QC_status'] = 'clean'
 
             # append noisyData to cleanDataRaw, row-wise
             QCData = pd.concat([cleanDataRaw, noisyData], axis=0)
+            del cleanDataRaw, noisyData
 
             # shuffle QCData row order to randomize cells for clustering chunks
             QCData = QCData.sample(frac=1.0, random_state=5)
@@ -214,26 +220,10 @@ def metaQC(data, self, args):
             )
 
             # rescale channel signal intensities (0-1) per channel per sample
-            for channel in abx_channels_dna:
-                for sample in natsorted(data['Sample'].unique()):
-                    
-                    sample_channel_data = QCData[
-                        QCData['Sample'] == sample][channel]
-
-                    scaler = (
-                        MinMaxScaler(feature_range=(0, 1), copy=True)
-                        .fit(sample_channel_data.values.reshape(-1, 1))
-                    )
-                    rescaled_data = scaler.transform(
-                        sample_channel_data.values.reshape(-1, 1)
-                    )
-
-                    rescaled_data = pd.DataFrame(
-                        data=rescaled_data,
-                        index=sample_channel_data.index,
-                    ).rename(columns={0: channel})
-
-                    QCData.update(rescaled_data)
+            QCData = prune_outliers(
+                QCData, [(channel, 0.0, 100.0) for channel in abx_channels_dna],
+                samples=data['Sample'].unique()
+            )
 
             # save QCData
             QCData.to_parquet(
@@ -478,16 +468,17 @@ def metaQC(data, self, args):
         if len(QCData) < (batch_size) * 2:
             num_chunks = 1
             chunks = np.array_split(QCData.index, num_chunks)
-            chunks = [QCData.loc[idx].copy() for idx in chunks]
         else:
             num_chunks = math.ceil(len(QCData) / batch_size)
             chunks = np.array_split(QCData.index, num_chunks)
-            chunks = [QCData.loc[idx].copy() for idx in chunks]
         
         #######################################################################
         # loop over QCData chunks
 
-        for chunk in chunks[chunk_index:]:
+        # (chunks holds row labels only; each chunk's data is materialized
+        # when it is its turn, instead of copying all of QCData up front)
+        for chunk_labels in chunks[chunk_index:]:
+            chunk = QCData.loc[chunk_labels].copy()
             if isinstance(chunk, pd.DataFrame):
                 
                 print()
@@ -1826,24 +1817,17 @@ def metaQC(data, self, args):
         # reclassifying final dataframe
         if reclass['ChunkIDX'].max() == len(chunks) - 1:
 
-            # create unique cell labels for raw data
-            for module_idx, module in enumerate(modules):
-                if module_dict[module_idx][0] == 'aggregateData':
-                    pre_qc = module_dict[module_idx][1].copy()
-                    pre_qc['handle'] = (
-                        pre_qc['CellID'].map(str) + '_' + pre_qc['Sample']
-                    )
+            # raw (aggregateData) values for all cells
+            pre_qc = read_checkpoint(modules[0])
 
-            # create unique cell labels for cleaned
+            # unique cell labels for raw data and for cleaned
             # data (before reclassifiction)
-            post_qc = module_dict[
-                [i for i in module_dict.keys()][-1]][1].copy()
-            post_qc['handle'] = (
-                post_qc['CellID'].map(str) + '_' + post_qc['Sample']
-            )
+            pre_qc_handle = pre_qc['CellID'].map(str) + '_' + pre_qc['Sample']
+            post_qc_handle = data['CellID'].map(str) + '_' + data['Sample']
 
             # get raw values of cells in post_qc data
-            cleaned_raw = pre_qc[pre_qc['handle'].isin(post_qc['handle'])]
+            in_post_qc = pre_qc_handle.isin(post_qc_handle)
+            del post_qc_handle
 
             # isolate clean cells reclassified as noisy
             drop = reclass[
@@ -1856,7 +1840,8 @@ def metaQC(data, self, args):
             else:
                 drop['handle'] = pd.Series()
             
-            dropped = cleaned_raw[~cleaned_raw['handle'].isin(drop['handle'])]
+            dropped = pre_qc[
+                in_post_qc & ~pre_qc_handle.isin(drop['handle'])]
 
             # isolate noisy cells reclassified as clean
             replace = reclass[
@@ -1872,9 +1857,11 @@ def metaQC(data, self, args):
             else:
                 replace['handle'] = pd.Series()
             
-            replaced = pre_qc[pre_qc['handle'].isin(replace['handle'])]
+            replaced = pre_qc[pre_qc_handle.isin(replace['handle'])]
+            del pre_qc, pre_qc_handle, in_post_qc
 
             data = pd.concat([dropped, replaced], axis=0).reset_index(drop=True)
+            del dropped, replaced
 
             ###################################################################
             # transform data
@@ -1884,29 +1871,9 @@ def metaQC(data, self, args):
 
             ###################################################################
             # rescale channel signal intensities (0-1) per channel per sample
-
-            for channel in abx_channels:
-                for sample in natsorted(data['Sample'].unique()):
-                    
-                    sample_channel_data = data[
-                        data['Sample'] == sample][channel]
-
-                    # rescale channel signal intensities
-                    scaler = (
-                        MinMaxScaler(feature_range=(0, 1), copy=True)
-                        .fit(sample_channel_data.values.reshape(-1, 1))
-                    )
-                    rescaled_data = scaler.transform(
-                        sample_channel_data.values.reshape(-1, 1)
-                    )
-
-                    rescaled_data = pd.DataFrame(
-                        data=rescaled_data,
-                        index=sample_channel_data.index
-                    ).rename(columns={0: channel})
-
-                    # data to return from metaQC module
-                    data.update(rescaled_data)
+            data = prune_outliers(
+                data, [(channel, 0.0, 100.0) for channel in abx_channels]
+            )
 
         else:
             logger.info(
@@ -1930,8 +1897,8 @@ def metaQC(data, self, args):
     qc_dict = {}
     for module_idx, module in enumerate(modules):
 
-        mod_name = module_dict[module_idx][0]
-        mod_data = len(module_dict[module_idx][1])
+        mod_name = module
+        mod_data = module_sizes[module]
 
         if mod_name not in ['aggregateData', 'selectROIs']:
             if self.metaQC:
@@ -2005,10 +1972,6 @@ def metaQC(data, self, args):
         bbox_inches='tight'
     )
     plt.close('all')
-
-    # drop indexing handle from data before returning
-    if self.metaQC:
-        data.drop('handle', axis=1, inplace=True)
 
     data = reorganize_dfcolumns(data, markers, 2, self)
 
