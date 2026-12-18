@@ -524,8 +524,6 @@ def metaQC(data, self, args):
                     chunk = chunk.sample(
                         frac=1.0, random_state=5)
 
-                    print(chunk[abx_channels_dna])
-
                     if self.embeddingAlgorithmQC == 'TSNE':
                         logger.info('Computing TSNE embedding...')
                         embedding = TSNE(

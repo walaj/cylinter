@@ -5,7 +5,7 @@ from . import components
 
 
 # number of rows converted to Arrow and written per parquet row group
-CHECKPOINT_BATCH_ROWS = 250_000
+CHECKPOINT_BATCH_ROWS = 1_000_000
 
 
 def save_checkpoint(data, config, module):

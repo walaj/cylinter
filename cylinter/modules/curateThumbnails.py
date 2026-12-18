@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import ast
 import yaml
@@ -28,6 +29,26 @@ from ..utils import (
 logger = logging.getLogger(__name__)
 
 
+def _find_cut_cells():
+    """Locate the cellcutter executable.
+
+    Prefer the copy installed alongside the running Python interpreter so
+    that CyLinter works when launched by path from an environment that has
+    not been activated (i.e. whose bin directory is not on PATH).
+    """
+
+    bin_dir = os.path.dirname(os.path.abspath(sys.executable))
+    for candidate in ('cut_cells', 'cut_cells.exe',
+                      os.path.join('Scripts', 'cut_cells.exe')):
+        path = os.path.join(bin_dir, candidate)
+        if os.path.isfile(path):
+            return path
+    return shutil.which('cut_cells') or 'cut_cells'
+
+
+CUT_CELLS = _find_cut_cells()
+
+
 def curateThumbnails(data, self, args):
 
     print()
@@ -54,9 +75,12 @@ def curateThumbnails(data, self, args):
         )
         sys.exit()
 
+    samples_without_mask = set()
+    samples_without_seg = set()
+
     for type in ['class', f'cluster_{self.dimensionEmbedding}d']:
 
-        df = data.copy()
+        df = data
         
         if type in df.columns:
 
@@ -137,8 +161,8 @@ def curateThumbnails(data, self, args):
             ###################################################################
             for pop in to_run:
 
-                # create dataframe to collect thumbnail images and metadata
-                long_table = pd.DataFrame()
+                # collect thumbnail images and metadata
+                thumbnail_rows = []
 
                 if type == f'cluster_{self.dimensionEmbedding}d':
 
@@ -188,6 +212,30 @@ def curateThumbnails(data, self, args):
                     if len(cellcutter_input) == 0:
                         continue
 
+                    # thumbnails cannot be cut without a segmentation mask
+                    if not get_filepath(self, check, sample, 'MASK'):
+                        if sample not in samples_without_mask:
+                            samples_without_mask.add(sample)
+                            logger.warning(
+                                f'Segmentation mask not found for sample '
+                                f'{sample}; skipping its thumbnails.'
+                            )
+                        continue
+
+                    # segmentation outlines are optional
+                    show_outlines = bool(
+                        self.segOutlines and
+                        get_filepath(self, check, sample, 'SEG')
+                    )
+                    if self.segOutlines and not show_outlines:
+                        if sample not in samples_without_seg:
+                            samples_without_seg.add(sample)
+                            logger.warning(
+                                f'Segmentation outlines not found for sample '
+                                f'{sample}; its thumbnails are shown '
+                                'without outlines.'
+                            )
+
                     # randomly select example cells
                     if len(cellcutter_input) > self.numThumbnails:
 
@@ -228,7 +276,7 @@ def curateThumbnails(data, self, args):
                     tif_file_path = get_filepath(self, check, sample, 'TIF')
                     mask_file_path = get_filepath(self, check, sample, 'MASK')
                     run(
-                        ["cut_cells", "--force", "--window-size",
+                        [CUT_CELLS, "--force", "--window-size",
                          f"{self.windowSize}", "--cells-per-chunk",
                          "200", "--cache-size", "57711",
                          f"{tif_file_path}",
@@ -248,7 +296,7 @@ def curateThumbnails(data, self, args):
 
                     z_img = zarr.open(z_path_img, mode='r')
 
-                    if self.segOutlines:
+                    if show_outlines:
 
                         # if not os.path.exists(
                         #    os.path.join(
@@ -288,7 +336,7 @@ def curateThumbnails(data, self, args):
                             self, check, sample, 'MASK'
                         )
                         run(
-                            ["cut_cells", "--force", "--window-size",
+                            [CUT_CELLS, "--force", "--window-size",
                              f"{self.windowSize}",
                              "--cells-per-chunk", "200",
                              "--cache-size", "57711",
@@ -362,7 +410,7 @@ def curateThumbnails(data, self, args):
                             slice = (slice * color_dict[marker])
                             blank_img += slice
 
-                        if self.segOutlines:
+                        if show_outlines:
 
                             # get segmentation thumbnails
                             seg = img_as_float(z_seg[0, cell, :, :])
@@ -377,14 +425,21 @@ def curateThumbnails(data, self, args):
                             blank_img += seg
 
                         # append merged thumbnail image to long_table
-                        append_df = pd.DataFrame.from_dict(
-                            {'sample': sample,
-                             'example': int(cell + 1),
-                             'image': blank_img}, orient='index').T
-                        
-                        long_table = pd.concat(
-                            [long_table, append_df], axis=0, ignore_index=True
+                        thumbnail_rows.append(
+                            (sample, int(cell + 1), blank_img)
                         )
+
+                # assemble the table of thumbnails once per population
+                # (rather than re-concatenating it for every thumbnail)
+                long_table = pd.DataFrame({
+                    'sample': pd.Series(
+                        [row[0] for row in thumbnail_rows], dtype=object),
+                    'example': pd.Series(
+                        [row[1] for row in thumbnail_rows], dtype=object),
+                    'image': pd.Series(
+                        [row[2] for row in thumbnail_rows], dtype=object),
+                })
+                del thumbnail_rows
 
                 # plot facet grid of thumbnails for current cluster
                 if not long_table.empty:

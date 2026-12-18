@@ -151,7 +151,7 @@ def clustering(data, self, args):
             )
 
         elif frac >= 1.0:
-            data = data.copy()
+            pass  # embed all cells
 
         else:
             logger.info(
@@ -217,8 +217,7 @@ def clustering(data, self, args):
             random_state=random_state
         )
 
-    data.reset_index(drop=True, inplace=True)
-    print(data[abx_channels])
+    data = data.reset_index(drop=True)
     print()
 
     # if embedding has already been computed

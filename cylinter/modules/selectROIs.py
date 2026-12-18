@@ -1016,23 +1016,22 @@ def selectROIs(data, self, args):
             if self.delintMode is False:
                 sample_data['inter1'] = ~sample_data['inter1']
 
-            idxs_to_drop[sample] = list(
-                sample_data['CellID'][
-                    sample_data['inter1'] | drop_artifact_ids]
-            )
+            # (cells are identified by their unique dataframe index)
+            idxs_to_drop[sample] = sample_data.index[
+                (sample_data['inter1'] | drop_artifact_ids).to_numpy()
+            ]
        
         print()
 
         # drop cells from samples
-        for sample, cell_ids in idxs_to_drop.items():
-            if cell_ids:
+        for sample, cell_idxs in idxs_to_drop.items():
+            if len(cell_idxs) > 0:
                 logger.info(f'Dropping cells from sample: {sample}')
-                global_idxs_to_drop = data[
-                    (data['Sample'] == sample) &
-                    (data['CellID'].isin(set(cell_ids)))].index
-                data.drop(global_idxs_to_drop, inplace=True)
-            else:
-                pass
+        global_idxs_to_drop = np.concatenate(
+            [np.asarray(v) for v in idxs_to_drop.values()] or [[]]
+        )
+        if len(global_idxs_to_drop) > 0:
+            data = data[~data.index.isin(global_idxs_to_drop)]
         print()
 
         # save plots of selected data points

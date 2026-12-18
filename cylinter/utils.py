@@ -562,6 +562,8 @@ def _flat_image_pyramid(tiff, tiff_path, channel):
     """
 
     page = tiff.pages[channel]
+    if not isinstance(page, tifffile.TiffPage):
+        page = page.aspage()  # lightweight TiffFrame -> full TiffPage
 
     try:
         level0 = tifffile.memmap(tiff_path, page=channel, mode='r')
