@@ -13,7 +13,7 @@ from magicgui import magicgui
 
 from ..utils import (
     input_check, read_markers, marker_channel_number, single_channel_pyramid,
-    get_filepath, reorganize_dfcolumns, sort_qc_report
+    get_filepath, reorganize_dfcolumns, sort_qc_report, read_segmentation, remove_layer
 )
 
 logger = logging.getLogger(__name__)
@@ -85,13 +85,15 @@ def callback(self, viewer, channel, sample, data, initial_callback, next_widget,
             contrast_limits=(min, max)
         )
 
-    file_path = get_filepath(self, check, sample, 'SEG')
-    seg, min, max, _, _ = single_channel_pyramid(file_path, channel=0)
-    viewer.add_image(
-        seg, rgb=False, blending='additive', colormap='gray',
-        visible=False, name='segmentation', scale=scale, units=units,
-        contrast_limits=(min, max)
+    seg, min, max, _, _ = read_segmentation(
+        self, check, sample
     )
+    if seg is not None:
+        viewer.add_image(
+            seg, rgb=False, blending='additive', colormap='gray',
+            visible=False, name='segmentation', scale=scale, units=units,
+            contrast_limits=(min, max)
+        )
 
     # apply previously defined contrast limits if they exist 
     try:
@@ -292,7 +294,7 @@ def setContrast(data, self, args):
         )
         sys.exit()
 
-    viewer = napari.Viewer(title='CyLinter')
+    viewer = napari.Viewer(title='CyLinter (Set Contrast)')
 
     # generate next sample selection Qt widget
     next_widget = QtWidgets.QWidget()

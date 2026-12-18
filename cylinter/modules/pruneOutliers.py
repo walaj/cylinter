@@ -26,7 +26,7 @@ from qtpy.QtCore import QTimer
 
 from ..utils import (
     input_check, read_markers, marker_channel_number, sort_qc_report, 
-    single_channel_pyramid, get_filepath, reorganize_dfcolumns
+    single_channel_pyramid, get_filepath, reorganize_dfcolumns, read_segmentation, remove_layer
 )
 
 import matplotlib
@@ -534,13 +534,15 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
             )
 
             # read segmentation outlines
-            file_path = get_filepath(self, check, sample, 'SEG')
-            seg, min, max, _, _ = single_channel_pyramid(file_path, channel=0)
-            viewer.add_image(
-                seg, rgb=False, blending='additive', opacity=1.0,
-                colormap='gray', visible=False, name='segmentation',
-                scale=scale, units=units, contrast_limits=(min, max)
+            seg, min, max, _, _ = read_segmentation(
+                self, check, sample
             )
+            if seg is not None:
+                viewer.add_image(
+                    seg, rgb=False, blending='additive', opacity=1.0,
+                    colormap='gray', visible=False, name='segmentation',
+                    scale=scale, units=units, contrast_limits=(min, max)
+                )
 
             # grab centroids of low signal intensity outliers
             low_centroids = dfTrim[
@@ -799,7 +801,7 @@ def pruneOutliers(data, self, args):
         sys.exit()
     
     # initialize Napari viewer
-    viewer = napari.Viewer(title='CyLinter')
+    viewer = napari.Viewer(title='CyLinter (Prune Outliers)')
 
     # generate Qt widget for specifying percentile cutoffs
     percentiles_widget = QtWidgets.QWidget()

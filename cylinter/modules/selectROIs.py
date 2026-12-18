@@ -24,7 +24,7 @@ from magicgui.widgets import ComboBox, SpinBox, Container, Button, CheckBox
 from ..utils import (
     input_check, read_markers, get_filepath, marker_channel_number,
     sort_qc_report, single_channel_pyramid, triangulate_ellipse,
-    reorganize_dfcolumns, upscale, ArtifactInfo, artifact_detector_v3
+    reorganize_dfcolumns, upscale_mask, sample_mask, image_shape, open_tiff, ArtifactInfo, artifact_detector_v3
 )
 
 logger = logging.getLogger(__name__)
@@ -128,7 +128,7 @@ def selectROIs(data, self, args):
         samples = iter(self.samplesForROISelection)
         sample = next(samples)
 
-        viewer = napari.Viewer(title='CyLinter')
+        viewer = napari.Viewer(title='CyLinter (ROI Selection)')
         viewer.scale_bar.visible = True
 
         ###################################################################
@@ -230,9 +230,15 @@ def selectROIs(data, self, args):
             # cell segmentation outlines channel, read first (regardless of
             # showAbChannels) to obtain pixel scale/units, which are shared
             # across all channels of the same image
-            file_path = get_filepath(self, check, sample, 'SEG')
-            seg, seg_min, seg_max, scale, units = single_channel_pyramid(
-                file_path, channel=0)
+            seg_file_path = get_filepath(self, check, sample, 'SEG')
+            if seg_file_path:
+                seg, seg_min, seg_max, scale, units = single_channel_pyramid(
+                    seg_file_path, channel=0)
+            else:
+                # no segmentation outlines for this sample; get pixel
+                # scale/units from the image itself
+                _, scale, units = open_tiff(
+                    get_filepath(self, check, sample, 'TIF'))
 
             # antibody channels
             if self.showAbChannels:
@@ -253,11 +259,13 @@ def selectROIs(data, self, args):
             # to be implemented here
 
             # cell segmentation outlines channel
-            viewer.add_image(
-                seg, rgb=False, blending='additive', opacity=1.0,
-                colormap='gray', visible=False, name='segmentation',
-                scale=scale, units=units, contrast_limits=(seg_min, seg_max)
-            )
+            if seg_file_path:
+                viewer.add_image(
+                    seg, rgb=False, blending='additive', opacity=1.0,
+                    colormap='gray', visible=False, name='segmentation',
+                    scale=scale, units=units,
+                    contrast_limits=(seg_min, seg_max)
+                )
 
             # DNA1 channel
             file_path = get_filepath(self, check, sample, 'TIF')
@@ -495,17 +503,21 @@ def selectROIs(data, self, args):
                                 else:
                                     continue
                             else:
-                                upscaled_mask = upscale(
-                                    artifact_info.mask > 0, 
-                                    global_state.loaded_ims[abx_channel][0]
+                                # upscale as uint8 (1 byte/pixel) rather
+                                # than via a float64 intermediate
+                                upscaled_mask = upscale_mask(
+                                    (artifact_info.mask > 0).astype(np.uint8),
+                                    global_state.loaded_ims[
+                                        abx_channel][0].shape
                                 )
 
                                 # save polygon vertices for automated ROI masks
                                 # find contours in the binary mask
                                 contours, _ = cv2.findContours(
-                                    upscaled_mask.astype(np.uint8),
+                                    upscaled_mask,
                                     cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
                                 )
+                                del upscaled_mask
 
                                 # compute mask vertices for current sample
                                 for contour in contours:
@@ -882,85 +894,71 @@ def selectROIs(data, self, args):
         samples = self.samplesForROISelection
         for sample in samples:
 
-            try:
-                extra_layers['ROI'][sample]
+            # cell centroids (in pixels) as plain integer arrays
+            sample_data = data.loc[
+                data['Sample'] == sample,
+                [self.xCoordinateCol, self.yCoordinateCol, 'CellID']
+            ].astype(int)
+            xs = sample_data[self.xCoordinateCol].to_numpy()
+            ys = sample_data[self.yCoordinateCol].to_numpy()
+
+            # image dimensions are read from the file header; no pixel
+            # data are loaded
+            ih, iw = image_shape(get_filepath(self, check, sample, 'TIF'))
+
+            # create pillow image to convert into boolean mask
+            def shape_layer_to_mask(layer_data):
+                
+                img = Image.new('L', (iw, ih))
+
+                for shape_type, verts in layer_data:
+
+                    # snap any floating point verts to array
+                    selection_verts = np.round(verts).astype(int)  
+
+                    if shape_type == 'ellipse':
+
+                        vertices, triangles = triangulate_ellipse(
+                            selection_verts
+                        )
+
+                        # flip 2-tuple coordinates returned by
+                        # triangulate_ellipse() to draw image mask
+                        vertices = [tuple(reversed(tuple(i)))
+                                    for i in vertices]
+
+                        # update pillow image with polygon
+                        ImageDraw.Draw(img).polygon(
+                            vertices, outline=1, fill=1
+                        )
+
+                    else:
+                        vertices = list(tuple(
+                            zip(selection_verts[:, 1],
+                                selection_verts[:, 0])
+                        ))
+
+                        # update pillow image with polygon
+                        ImageDraw.Draw(img).polygon(
+                            vertices, outline=1, fill=1)
+
+                # convert pillow image into boolean numpy array
+                mask = np.array(img, dtype=bool)
+                
+                return mask
+
+            if sample in extra_layers['ROI']:
 
                 logger.info(f'Generating ROI mask(s) for sample: {sample}')
 
-                sample_data = data[[self.xCoordinateCol, self.yCoordinateCol, 'CellID']][
-                    data['Sample'] == sample].astype(int)
-
-                sample_data['tuple'] = list(
-                    zip(sample_data[self.xCoordinateCol],
-                        sample_data[self.yCoordinateCol])
-                )
-
-                file_path = get_filepath(self, check, sample, 'TIF')
-                channel_number = marker_channel_number(
-                    self, markers, self.counterstainChannel
-                )
-                dna, min, max, _, _ = single_channel_pyramid(
-                    file_path, channel=channel_number
-                )
-
-                # create pillow image to convert into boolean mask
-                def shape_layer_to_mask(layer_data):
-                    
-                    img = Image.new(
-                        'L', (dna[0].shape[1], dna[0].shape[0]))
-
-                    for shape_type, verts in layer_data:
-
-                        # snap any floating point verts to array
-                        selection_verts = np.round(verts).astype(int)  
-
-                        if shape_type == 'ellipse':
-
-                            vertices, triangles = triangulate_ellipse(
-                                selection_verts
-                            )
-
-                            # flip 2-tuple coordinates returned by
-                            # triangulate_ellipse() to draw image mask
-                            vertices = [tuple(reversed(tuple(i)))
-                                        for i in vertices]
-
-                            # update pillow image with polygon
-                            ImageDraw.Draw(img).polygon(
-                                vertices, outline=1, fill=1
-                            )
-
-                        else:
-                            vertices = list(tuple(
-                                zip(selection_verts[:, 1],
-                                    selection_verts[:, 0])
-                            ))
-
-                            # update pillow image with polygon
-                            ImageDraw.Draw(img).polygon(
-                                vertices, outline=1, fill=1)
-
-                    # convert pillow image into boolean numpy array
-                    mask = np.array(img, dtype=bool)
-                    
-                    return mask
-
                 # use numpy fancy indexing to get centroids
                 # where boolean mask is True
-                xs, ys = zip(*sample_data['tuple'])
                 ROI_mask = shape_layer_to_mask(extra_layers['ROI'][sample])
-                inter1 = ROI_mask[ys, xs]
-                sample_data['inter1'] = inter1
+                sample_data['inter1'] = ROI_mask[ys, xs]
+                del ROI_mask
             
-            except KeyError:
+            else:
                 logger.info(f'No ROIs selected for sample: {sample}')
-                sample_data = data[[self.xCoordinateCol, self.yCoordinateCol, 'CellID']][
-                    data['Sample'] == sample].astype(int)
-                sample_data['tuple'] = list(
-                    zip(sample_data[self.xCoordinateCol],
-                        sample_data[self.yCoordinateCol])
-                )
-                xs, ys = zip(*sample_data['tuple'])
                 sample_data['inter1'] = False
 
             # might want to keep track if auto artifact detect 
@@ -990,24 +988,20 @@ def selectROIs(data, self, args):
                             (global_state.artifact_proba > 
                              global_state.artifact_detection_threshold)
                     elif self.artifactDetectionMethod == 'classical':
-                        masks = []
+                        # Query each channel's low-resolution artifact mask
+                        # at the cell centroids directly. This is equivalent
+                        # to upscaling every mask to full resolution and
+                        # OR-ing them, without allocating any
+                        # full-resolution arrays.
+                        inter2 = False
                         for abx_channel in abx_channels:
                             artifact_info = extra_layers[
                                 f'{abx_channel}_mask'].get(sample)
                             if artifact_info is None:
                                 continue
-                            else:
-                                upscaled_mask = upscale(
-                                    artifact_info.mask > 0, 
-                                    global_state.loaded_ims[abx_channel][0]
-                                )
-                                masks.append(upscaled_mask)
-
-                        if len(masks) == 0:
-                            inter2 = False
-                        else:
-                            ROI2_mask = np.logical_or.reduce(masks)
-                            inter2 = ROI2_mask[ys, xs]
+                            inter2 = inter2 | sample_mask(
+                                artifact_info.mask > 0, (ih, iw), ys, xs
+                            )
 
                     sample_data['inter2'] = inter2
             else:

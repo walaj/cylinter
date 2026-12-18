@@ -27,7 +27,7 @@ from magicgui import magicgui
 from ..utils import (
     input_check, read_markers, marker_channel_number, sort_qc_report,
     single_channel_pyramid, categorical_cmap, get_filepath, 
-    reorganize_dfcolumns, compute_gmm
+    reorganize_dfcolumns, compute_gmm, read_segmentation, remove_layer
 )
 
 logger = logging.getLogger(__name__)
@@ -90,14 +90,16 @@ def callback(self, viewer, sample, samples_to_run, data, ratios_melt, initial_ca
         )
 
         # add cell segmentation outlines to Napari viewer
-        file_path = get_filepath(self, check, sample, 'SEG')
-        seg, min, max, _, _ = single_channel_pyramid(file_path, channel=0)
-        viewer.add_image(
-            seg, rgb=False, blending='additive',
-            opacity=0.5, colormap='gray', visible=False,
-            name='segmentation', scale=scale, units=units,
-            contrast_limits=(min, max)
+        seg, min, max, _, _ = read_segmentation(
+            self, check, sample
         )
+        if seg is not None:
+            viewer.add_image(
+                seg, rgb=False, blending='additive',
+                opacity=0.5, colormap='gray', visible=False,
+                name='segmentation', scale=scale, units=units,
+                contrast_limits=(min, max)
+            )
 
         # remove hist_widget dock and layout attributes from layout if exist
         if not initial_callback:
@@ -246,8 +248,7 @@ def callback(self, viewer, sample, samples_to_run, data, ratios_melt, initial_ca
 
             # remove existing centroids, plot new centroid selection in Napari
             if not centroids.empty:
-                if len(viewer.layers) == 4:
-                    viewer.layers.pop(3)
+                remove_layer(viewer, 'Selected Cells')
                 viewer.add_points(
                     centroids,
                     name='Selected Cells',
@@ -501,7 +502,7 @@ def cycleCorrelation(data, self, args):
     ##########################################################
     
     # initialize Napari viewer
-    viewer = napari.Viewer(title='CyLinter')
+    viewer = napari.Viewer(title='CyLinter (Cycle Correlation)')
 
     # generate arbitrary sample selection Qt widget
     selection_widget = QtWidgets.QWidget()
@@ -576,8 +577,23 @@ def cycleCorrelation(data, self, args):
     if not os.path.exists(plot_dir):
         os.mkdir(plot_dir)
     
+    # Apply the cutoffs stored in the QC report to ALL samples, not just
+    # those thresholded during the current session. Otherwise, re-running
+    # this module with previously saved cutoffs (or resuming an interrupted
+    # session) would silently leave the earlier samples unfiltered.
     idxs_to_drop = {}
-    for sample in samples_to_run:
+    for sample in samples:
+
+        try:
+            lowerCutoff, upperCutoff = qc_report['cycleCorrelation'][sample]
+            float(lowerCutoff), float(upperCutoff)
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                f'No cutoffs found in QC report for sample {sample}; '
+                'its cells are left unfiltered. Re-run the cycleCorrelation '
+                'module to assign cutoffs.'
+            )
+            continue
 
         # isolate sample data
         group = ratios_melt[ratios_melt['sample'] == sample]
@@ -589,7 +605,6 @@ def cycleCorrelation(data, self, args):
         # isolate ratio data
         cycle_data = group[group['cycle'] == cycle_ratio]
 
-        lowerCutoff, upperCutoff = qc_report['cycleCorrelation'][sample]
 
         # select all data points if sliders were not adjusted
         if lowerCutoff == upperCutoff:

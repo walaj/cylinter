@@ -666,7 +666,7 @@ def metaQC(data, self, args):
                     if chunk_index == 0:
                     
                         # initial Napari viewer without images
-                        viewer = napari.Viewer(title='CyLinter')
+                        viewer = napari.Viewer(title='CyLinter (MetaQC)')
 
                         # generate Qt widget
                         cluster_widget = QtWidgets.QWidget()

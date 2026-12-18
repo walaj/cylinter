@@ -39,7 +39,7 @@ from ..utils import (
     input_check, read_markers, matplotlib_warnings, categorical_cmap,
     SelectFromCollection, cluster_expression, marker_channel_number,
     single_channel_pyramid, log_banner, log_multiline, get_filepath,
-    reorganize_dfcolumns, sort_qc_report
+    reorganize_dfcolumns, sort_qc_report, read_segmentation, remove_layer
 )
 
 logger = logging.getLogger(__name__)
@@ -430,7 +430,7 @@ def clustering(data, self, args):
     while not check_report_structure(report_path):
 
         # initialize Napari viewer without images
-        viewer = napari.Viewer(title='CyLinter')
+        viewer = napari.Viewer(title='CyLinter (Clustering)')
 
         # generate Qt widget
         cluster_widget = QtWidgets.QWidget()
@@ -1265,11 +1265,8 @@ def clustering(data, self, args):
                         # read segmentation outlines first (regardless of
                         # showAbChannels) to obtain pixel scale/units, which
                         # are shared across all channels of the same image
-                        file_path = get_filepath(self, check, value, 'SEG')
-                        seg, seg_min, seg_max, scale, units = (
-                            single_channel_pyramid(
-                                file_path, channel=0
-                            )
+                        seg, seg_min, seg_max, scale, units = read_segmentation(
+                            self, check, value
                         )
 
                         if self.showAbChannels:
@@ -1307,12 +1304,13 @@ def clustering(data, self, args):
                         )
 
                         # add segmentation outlines to Napari
-                        viewer.add_image(
-                            seg, rgb=False, blending='additive',
-                            colormap='gray', visible=False,
-                            name='segmentation', scale=scale, units=units,
-                            contrast_limits=(seg_min, seg_max)
-                        )
+                        if seg is not None:
+                            viewer.add_image(
+                                seg, rgb=False, blending='additive',
+                                colormap='gray', visible=False,
+                                name='segmentation', scale=scale, units=units,
+                                contrast_limits=(seg_min, seg_max)
+                            )
 
                         # read first DNA, add to Napari
                         file_path = get_filepath(self, check, value, 'TIF')

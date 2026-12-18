@@ -33,7 +33,7 @@ from magicgui import magicgui
 from ..utils import (
     input_check, read_markers, single_channel_pyramid,
     marker_channel_number, log_banner, log_multiline, get_filepath,
-    reorganize_dfcolumns, sort_qc_report
+    reorganize_dfcolumns, sort_qc_report, read_segmentation, remove_layer
 )
 
 from ..config import BooleanTerm
@@ -221,15 +221,15 @@ def callback(self, viewer, data, hist_widget, hist_layout, selection_widget, sel
         )
             
         # read segmentation outlines
-        file_path = get_filepath(self, check, sample, 'SEG')
-        seg, min, max, _, _ = single_channel_pyramid(
-            file_path, channel=0
+        seg, min, max, _, _ = read_segmentation(
+            self, check, sample
         )
-        viewer.add_image(
-            seg, rgb=False, blending='additive', opacity=1.0, colormap='gray',
-            visible=False, name='segmentation', scale=scale, units=units, 
-            contrast_limits=(min, max)
-        )
+        if seg is not None:
+            viewer.add_image(
+                seg, rgb=False, blending='additive', opacity=1.0, colormap='gray',
+                visible=False, name='segmentation', scale=scale, units=units, 
+                contrast_limits=(min, max)
+            )
 
         # read marker channel
         reversed_abx_channels = abx_channels.copy()
@@ -425,14 +425,7 @@ def callback(self, viewer, data, hist_widget, hist_layout, selection_widget, sel
 
             # remove existing centroids and
             # plot new centroid selection in Napari window
-            if current_gateOG is not None:
-                layers = 5
-            else:
-                layers = 4
-
-            # if not centroids.empty:
-            if len(viewer.layers) == layers:
-                viewer.layers.pop(layers - 1)
+            remove_layer(viewer, 'adjusted gate')
 
             viewer.add_points(
                 centroids, name='adjusted gate', face_color='yellow',
@@ -765,7 +758,7 @@ def gating(data, self, args):
         #######################################################################
         # gate data
 
-        viewer = napari.Viewer(title='CyLinter')
+        viewer = napari.Viewer(title='CyLinter (Gating)')
 
         # generate PDF refresh Qt widget
         pdf_widget = QtWidgets.QWidget()

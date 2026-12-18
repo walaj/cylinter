@@ -25,8 +25,8 @@ def aggregateData(data, self, args):
     # initialize CyLinter QC report if it hasn't been already
     report_path = os.path.join(self.outDir, 'cylinter_report.yml')
     if not os.path.exists(report_path):
-        f = open(report_path, 'w')
-        yaml.dump({}, f)
+        with open(report_path, 'w') as f:
+            yaml.dump({}, f)
     
     df_list = []
     channel_setlist = []
@@ -43,12 +43,24 @@ def aggregateData(data, self, args):
             logger.info(f'IMPORTING sample {key}')
 
             file_path = get_filepath(self, check, sample, 'CSV')
-            csv = pd.read_csv(file_path)
 
-            # drop markers in markersToExclude config parameter
-            csv.drop(
-                columns=[i for i in self.markersToExclude
-                         if i in csv.columns], inplace=True)
+            # Only parse the columns that are used downstream (markers not
+            # in markersToExclude plus boilerplate columns). Feature tables
+            # often carry many unused columns, and parsing them all costs
+            # both time and memory.
+            wanted = set(markers['marker_name']).union([
+                'CellID', self.xCoordinateCol, self.yCoordinateCol, 'Area',
+                'MajorAxisLength', 'MinorAxisLength', 'Eccentricity',
+                'Solidity', 'Extent', 'Orientation'
+            ])
+            try:
+                csv = pd.read_csv(file_path, usecols=lambda col: col in wanted)
+            except Exception as e:
+                logger.info(
+                    f'Aborting; unable to read single-cell data table '
+                    f'"{file_path}" ({e}).'
+                )
+                sys.exit()
 
             # select boilerplate columns
             cols = (
@@ -113,8 +125,9 @@ def aggregateData(data, self, args):
                 csv = csv[cols]
             except KeyError as e:
                 logger.info(
-                    'Aborting; some (or all) marker names in markers.csv do not appear '
-                    'as columns in the single-cell data table. Check for spelling and case.'
+                    f'Aborting; some (or all) marker names in markers.csv do not appear '
+                    f'as columns in the single-cell data table for sample {sample}. '
+                    'Check for spelling and case.'
                 )
                 print(e)
                 sys.exit()
@@ -155,6 +168,13 @@ def aggregateData(data, self, args):
     print()
 
     # stack dataframes row-wise
+    if not df_list:
+        logger.info(
+            'Aborting; no samples to import. Check the sampleMetadata and '
+            'samplesToExclude settings in cylinter_config.yml.'
+        )
+        sys.exit()
+
     data = pd.concat(df_list, axis=0)
     del df_list
 
@@ -176,7 +196,7 @@ def aggregateData(data, self, args):
             ' samples and will be dropped from downstream analysis.'
         )
 
-    data = data[channels_set].copy()
+    data = data[channels_set]
 
     # sort by Sample and CellID to be tidy
     data.sort_values(by=['Sample', 'CellID'], inplace=True)

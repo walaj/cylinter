@@ -41,16 +41,29 @@ class Config:
         config = cls()
         with open(path) as f:
             data = yaml.safe_load(f)
+        try:
+            return cls._from_dict(config, data)
+        except KeyError as e:
+            raise SystemExit(
+                f'Aborting; required setting {e} is missing from the '
+                f'configuration file {path}. See cylinter_config.yml in the '
+                'CyLinter repository for the full list of settings.'
+            ) from None
+
+    @staticmethod
+    def _from_dict(config, data):
         config.inDir = pathlib.Path(data['inDir']).resolve()
         config.outDir = pathlib.Path(data['outDir']).resolve()
         config._parse_sample_metadata(data['sampleMetadata'])
         config.samplesToExclude = list(data['samplesToExclude'])
         config.counterstainChannel = str(data['counterstainChannel'])
         config.markersToExclude = list(data['markersToExclude'])
-        config.xCoordinateCol = str(data['xCoordinateCol'])
-        config.yCoordinateCol = str(data['yCoordinateCol'])
-        if data['pixelSize'] is None:
-            config.pixelSize = data['pixelSize']
+        # These settings were added after the first public releases; fall
+        # back to their defaults so that older config files keep working.
+        config.xCoordinateCol = str(data.get('xCoordinateCol', 'X_centroid'))
+        config.yCoordinateCol = str(data.get('yCoordinateCol', 'Y_centroid'))
+        if data.get('pixelSize') is None:
+            config.pixelSize = None
         else:
             config.pixelSize = float(data['pixelSize'])
 

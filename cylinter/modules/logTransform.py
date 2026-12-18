@@ -14,9 +14,7 @@ def logTransform(data, self, args):
         markers_to_exclude=self.markersToExclude, data=None
     )
 
-    abx_channels_mod = data[abx_channels].copy()
-    abx_channels_mod = np.log10(abx_channels_mod + 0.001)
-    data.loc[:, abx_channels] = abx_channels_mod
+    data.loc[:, abx_channels] = np.log10(data[abx_channels] + 0.001)
     
     # clip cells with zero-valued signal intensities to the Nth percentile of the
     # distribution (not considering the zero-valued signals themselves).     

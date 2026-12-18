@@ -4,17 +4,36 @@ import pandas as pd
 from . import components
 
 
+# number of rows converted to Arrow and written per parquet row group
+CHECKPOINT_BATCH_ROWS = 250_000
+
+
 def save_checkpoint(data, config, module):
     module_name = module.__name__
     path = config.checkpoint_path / f"{module_name}.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Ideally we would have just used pandas' to_parquet instead of calling
-    # pyarrow directly, but to_parquet has as an over-zealous validity check on
-    # the input dataframe that errors with a column MultiIndex. If that bug is
-    # resolved we can switch to use just the following commented line.
-    # data.to_parquet(path, index=True)
-    table = pyarrow.Table.from_pandas(data)
-    pyarrow.parquet.write_table(table, path)
+    # pyarrow is called directly (rather than pandas' to_parquet) so that the
+    # dataframe can be converted and written in batches. Converting the whole
+    # dataframe at once creates a second, Arrow-formatted copy of it in
+    # memory right when memory use is already at its peak.
+    #
+    # preserve_index=True stores the index as a regular column in every
+    # batch, so all batches share a schema and the index round-trips intact.
+    schema = pyarrow.Table.from_pandas(
+        data.iloc[:0], preserve_index=True
+    ).schema
+    tmp_path = path.with_suffix('.parquet.tmp')
+    with pyarrow.parquet.ParquetWriter(tmp_path, schema) as writer:
+        for start in range(0, max(len(data), 1), CHECKPOINT_BATCH_ROWS):
+            batch = pyarrow.Table.from_pandas(
+                data.iloc[start:start + CHECKPOINT_BATCH_ROWS],
+                schema=schema, preserve_index=True
+            )
+            writer.write_table(batch)
+            del batch
+    # write-then-rename so an interrupted run never leaves a truncated
+    # checkpoint behind
+    tmp_path.replace(path)
 
 
 def run_pipeline(config, start_module_name):
@@ -128,7 +147,6 @@ def run_pipeline(config, start_module_name):
 
     # start_idx = module_order[start_index:]
     for module in components.pipeline_modules[start_index:]:
-        print(f'Running: {module}')
         data = module(data, qc, config)  # getattr(qc, module)
         # data(config)
         save_checkpoint(data, config, module)

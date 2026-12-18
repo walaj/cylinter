@@ -4,6 +4,7 @@ import re
 import glob
 import yaml
 import logging
+import functools
 from dataclasses import dataclass
 from typing import Dict
 from uuid import uuid4
@@ -62,22 +63,83 @@ def log_multiline(log_function, msg):
         log_function(line)
 
 
+TIF_EXTENSIONS = ['.ome.tif', '.tif']
+
+
+def _find_standard_file(folder, key, extensions):
+    """Return the path of the file in folder named <key><ext>, or None.
+
+    Exact <key><ext> matches are preferred (in the order of extensions);
+    otherwise fall back to the historical "<key>.*<last ext>" glob.
+    """
+
+    for ext in extensions:
+        path = os.path.join(folder, f'{key}{ext}')
+        if os.path.isfile(path):
+            return path
+
+    matches = sorted(
+        glob.glob(os.path.join(glob.escape(folder), f'{glob.escape(key)}.*{extensions[-1][1:]}'))
+    )
+    return matches[0] if matches else None
+
+
 def input_check(self):
+    """Validate the input directory and return (layout, markers_filepath).
+
+    The result is cached on the QC object because this function is called
+    by every module (and by GUI callbacks) and would otherwise re-scan the
+    input directory each time.
+    """
+
+    cached = getattr(self, '_input_check_result', None)
+    if cached is not None:
+        return cached
+
+    result = _input_check(self)
+    try:
+        self._input_check_result = result
+    except AttributeError:
+        pass
+    return result
+
+
+def _input_check(self):
 
     # check for redundant sampleMetadata keys
     if len(set(self.sampleNames.keys())) != len(self.sampleNames.keys()):
         logger.info('Aborting; sampleMetadata contains redundant keys.')
         sys.exit()
-    
+
+    if not os.path.isdir(self.inDir):
+        logger.info(f'Aborting; input directory "{self.inDir}" does not exist.')
+        sys.exit()
+    if not os.access(self.inDir, os.R_OK):
+        logger.info(f'Aborting; input directory "{self.inDir}" is not readable.')
+        sys.exit()
+
     contents = os.listdir(self.inDir)
 
-    # check whether input directory contains expected files and folders:
-    if any(element not in contents for element in
-           ['cylinter_config.yml', 'markers.csv', 'csv', 'tif', 'seg', 'mask']):
+    # The standard layout requires markers.csv plus "csv" and "tif" folders.
+    # "seg" (segmentation outlines) and "mask" (segmentation masks) folders
+    # are optional: modules that use them degrade gracefully when absent.
+    standard_required = ['markers.csv', 'csv', 'tif']
+    if any(element not in contents for element in standard_required):
 
         ##########################################################################################
         # if not, check for mcmicro input directory
-        
+
+        if any('--' not in key for key in self.sampleNames.keys()):
+            missing = [e for e in standard_required if e not in contents]
+            logger.info(
+                f'Aborting; input directory "{self.inDir}" is missing {missing} and '
+                'sampleMetadata keys are not in MCMICRO format '
+                '(<sample>--<segmentation-method>_<object>). For the standard layout, '
+                'provide markers.csv plus "csv" and "tif" folders ("seg" and "mask" '
+                'folders are optional).'
+            )
+            sys.exit()
+
         # test for TMA data
         if 'dearray' in contents:
             try:
@@ -216,86 +278,45 @@ def input_check(self):
 
         ##########################################################################################
 
-    # next, check that csv, tif, seg, and mask subdirectories each contain files for all samples
-    csv_names = set(
-        [os.path.basename(path).rsplit('.', 1)[0] for path
-         in glob.glob(os.path.join(self.inDir, 'csv', '*.csv'))]
-    )
+    # next, check that each sample in sampleMetadata has its input files
+    keys = list(self.sampleNames.keys())
+    folders = {
+        'csv': (['.csv'], True), 'tif': (TIF_EXTENSIONS, True),
+        'seg': (TIF_EXTENSIONS, False), 'mask': (TIF_EXTENSIONS, False),
+    }
+    abort = False
+    for folder_name, (extensions, required) in folders.items():
+        folder = os.path.join(self.inDir, folder_name)
+        log = logger.info if required else logger.warning
 
-    tif_names = set(
-        [os.path.basename(path) for path in glob.glob(os.path.join(self.inDir, 'tif', '*.tif'))]
-    )
-    if all('ome.tif' in s for s in tif_names):
-        tif_names = set(
-            [os.path.basename(path).rsplit('.ome.tif', 1)[0] for path
-             in glob.glob(os.path.join(self.inDir, 'tif', '*.tif'))]
-        )
-    elif all('.tif' in s for s in tif_names):
-        tif_names = set(
-            [os.path.basename(path).rsplit('.tif', 1)[0] for path
-             in glob.glob(os.path.join(self.inDir, 'tif', '*.tif'))]
-        )
-    else:
-        logger.info(
-            'Aborting; file names in "tif" folder have different extensions. '
-            'Ensure consistent use of file extensions (".tif" or ".ome.tif")'
-        )
-        sys.exit()
+        if not os.path.isdir(folder):
+            # only reachable for optional folders
+            logger.warning(
+                f'Input folder "{folder_name}" not found; continuing without it.'
+            )
+            continue
+        if not os.access(folder, os.R_OK):
+            log(f'Input folder "{folder}" is not readable.')
+            abort = abort or required
+            continue
 
-    seg_names = set(
-        [os.path.basename(path) for path in glob.glob(os.path.join(self.inDir, 'seg', '*.tif'))]
-    )
-    if all('ome.tif' in s for s in seg_names):
-        seg_names = set(
-            [os.path.basename(path).rsplit('.ome.tif', 1)[0] for path
-             in glob.glob(os.path.join(self.inDir, 'seg', '*.tif'))]
-        )
-    elif all('.tif' in s for s in seg_names):
-        seg_names = set(
-            [os.path.basename(path).rsplit('.tif', 1)[0] for path
-             in glob.glob(os.path.join(self.inDir, 'seg', '*.tif'))]
-        )
-    else:
-        logger.info(
-            'Aborting; file names in "seg" folder have different extensions. '
-            'Ensure consistent use of file extensions (".tif" or ".ome.tif")'
-        )
-        sys.exit()
-
-    mask_names = set(
-        [os.path.basename(path) for path in glob.glob(os.path.join(self.inDir, 'mask', '*.tif'))]
-    )
-    if all('ome.tif' in s for s in mask_names):
-        mask_names = set(
-            [os.path.basename(path).rsplit('.ome.tif', 1)[0] for path
-             in glob.glob(os.path.join(self.inDir, 'mask', '*.tif'))]
-        )
-    elif all('.tif' in s for s in mask_names):
-        mask_names = set(
-            [os.path.basename(path).rsplit('.tif', 1)[0] for path
-             in glob.glob(os.path.join(self.inDir, 'mask', '*.tif'))]
-        )
-    else:
-        logger.info(
-            'Aborting; file names in "mask" folder have different extensions. '
-            'Ensure consistent use of file extensions (".tif" or ".ome.tif")'
-        )
-        sys.exit()
-
-    if not all(s == csv_names for s in [csv_names, tif_names, seg_names, mask_names]):
-        logger.info(
-            'Aborting; check that "csv", "tif", "seg", and "mask" folders all contain the same '
-            'number of files with matching names. TIF/OME-TIFF files should end in '
-            '".tif", not ".tiff")'
-        )
-        sys.exit()
-    
-    # check that file names specified in cylinter_config.yml are contained in input directory
-    if not set(self.sampleNames.keys()).issubset(csv_names):
-        logger.info(
-            'Aborting; at least 1 sampleMetadata key in cylinter_config.yml '
-            'does not match a CSV filename.'
-        )
+        missing = [
+            key for key in keys if _find_standard_file(folder, key, extensions) is None
+        ]
+        if missing:
+            if required:
+                logger.info(
+                    f'Aborting; "{folder_name}" folder has no file for sampleMetadata '
+                    f'key(s) {missing}. Expected <key>{" or <key>".join(extensions)} '
+                    '(TIF/OME-TIFF files should end in ".tif", not ".tiff").'
+                )
+                abort = True
+            else:
+                logger.warning(
+                    f'"{folder_name}" folder has no file for sample(s) {missing}; '
+                    'continuing without them.'
+                )
+    if abort:
         sys.exit()
 
     markers_filepath = os.path.join(self.inDir, 'markers.csv')
@@ -303,23 +324,30 @@ def input_check(self):
 
 
 def get_filepath(self, check, sample, file_type):
+    """Return the path to a sample's input file.
+
+    In the standard layout, None is returned (rather than raising) when an
+    optional segmentation outline ("SEG") or mask ("MASK") file is absent.
+    """
 
     sampleMetadata_key = next(
         (key for key, val in self.sampleNames.items() if val == sample), None
     )
 
     if check == 'standard':
-        if file_type == 'CSV':
-            file_path = os.path.join(self.inDir, 'csv', f"{sampleMetadata_key}.csv")
-        if file_type == 'TIF':
-            file_path = glob.glob(
-                os.path.join(self.inDir, 'tif', f"{sampleMetadata_key}.*tif"))[0]
-        if file_type == 'SEG':
-            file_path = glob.glob(
-                os.path.join(self.inDir, 'seg', f"{sampleMetadata_key}.*tif"))[0]
-        if file_type == 'MASK':
-            file_path = glob.glob(
-                os.path.join(self.inDir, 'mask', f"{sampleMetadata_key}.*tif"))[0]
+        folder_name, extensions = {
+            'CSV': ('csv', ['.csv']), 'TIF': ('tif', TIF_EXTENSIONS),
+            'SEG': ('seg', TIF_EXTENSIONS), 'MASK': ('mask', TIF_EXTENSIONS),
+        }[file_type]
+        file_path = _find_standard_file(
+            os.path.join(self.inDir, folder_name), str(sampleMetadata_key), extensions
+        )
+        if file_path is None and file_type in ('CSV', 'TIF'):
+            logger.info(
+                f'Aborting; {file_type} file for sample {sample} not found in '
+                f'"{os.path.join(self.inDir, folder_name)}".'
+            )
+            sys.exit()
 
     elif check == 'mcmicro_TMA':
         sample_name = sampleMetadata_key.split('--')[0]
@@ -378,7 +406,24 @@ def napari_notification(msg):
 
 def read_markers(markers_filepath, counterstain_channel, markers_to_exclude, data):
 
-    markers = pd.read_csv(markers_filepath, dtype={0: 'int16', 1: 'int16', 2: 'str'}, comment='#')
+    if not os.path.exists(markers_filepath):
+        logger.info(
+            f'Aborting; markers.csv file not found at "{markers_filepath}". Include '
+            'markers.csv or ensure input file path ("inDir") is correct in cylinter_config.yml'
+        )
+        sys.exit()
+
+    try:
+        markers = pd.read_csv(
+            markers_filepath, dtype={0: 'int16', 1: 'int16', 2: 'str'}, comment='#'
+        )
+    except Exception as e:
+        logger.info(f'Aborting; markers.csv file could not be read ({e}).')
+        sys.exit()
+
+    if 'marker_name' not in markers.columns:
+        logger.info('Aborting; markers.csv has no "marker_name" column.')
+        sys.exit()
 
     if data is None:
         markers_to_include = [i for i in markers['marker_name'] if i not in markers_to_exclude]
@@ -448,25 +493,30 @@ def reorganize_dfcolumns(data, markers, cluster_dim, self):
     return data
 
 
-def single_channel_pyramid(tiff_path, channel):
+@functools.lru_cache(maxsize=16)
+def _open_tiff_cached(tiff_path, mtime):
+    """Open a TIFF once per file and parse its pixel-size metadata once.
+
+    Modules request one channel at a time, so without this cache a 40-channel
+    image is opened (and its IFDs/OME-XML re-parsed) 40 times per sample.
+    """
 
     tiff = tifffile.TiffFile(tiff_path)
-    
+
     # get pixel metadata
     scale = None
     units = None
     if tiff.ome_metadata is not None:
-
-        ome = tifffile.xml2dict(tiff.ome_metadata)
-        images = ome['OME']['Image']
-
-        # OME can store Image as dict or list
-        if isinstance(images, list):
-            pixels = images[0]['Pixels']
-        else:
-            pixels = images['Pixels']
-
         try:
+            ome = tifffile.xml2dict(tiff.ome_metadata)
+            images = ome['OME']['Image']
+
+            # OME can store Image as dict or list
+            if isinstance(images, list):
+                pixels = images[0]['Pixels']
+            else:
+                pixels = images['Pixels']
+
             scale = (
                 float(pixels['PhysicalSizeY']),
                 float(pixels['PhysicalSizeX'])
@@ -475,62 +525,116 @@ def single_channel_pyramid(tiff_path, channel):
                 pixels.get('PhysicalSizeYUnit', 'µm'),
                 pixels.get('PhysicalSizeXUnit', 'µm')
             )
+        except Exception:
+            scale = None
+            units = None
 
-        except (KeyError, TypeError):
-            pass
-    
-    if 'Faas' not in tiff.pages[0].software:
+    return tiff, scale, units
 
-        if len(tiff.series[0].levels) > 1:
 
-            pyramid = [zarr.open(s[channel].aszarr(), mode='r') for s in tiff.series[0].levels]
+def open_tiff(tiff_path):
+    """Return (TiffFile, scale, units) for tiff_path, aborting cleanly on failure."""
 
-            pyramid = [da.from_zarr(z) for z in pyramid]
+    if not tiff_path:
+        logger.info('Aborting; image file path is missing or empty.')
+        sys.exit()
+    try:
+        return _open_tiff_cached(str(tiff_path), os.path.getmtime(tiff_path))
+    except Exception as e:
+        logger.info(f'Aborting; unable to open TIFF file "{tiff_path}" ({e}).')
+        sys.exit()
 
-            min_val = pyramid[-1].min()
-            max_val = pyramid[-1].max()
 
+def image_shape(tiff_path):
+    """Return (height, width) of the full-resolution image without reading pixels."""
+
+    tiff, _, _ = open_tiff(tiff_path)
+    page = tiff.pages[0]
+    return int(page.imagelength), int(page.imagewidth)
+
+
+def _flat_image_pyramid(tiff, tiff_path, channel):
+    """Build a 4-level (4x per level) pyramid for a non-pyramidal image.
+
+    The full-resolution level is kept out of RAM whenever the file allows it
+    (memory-mapped if stored uncompressed/contiguous, otherwise read lazily
+    chunk-by-chunk); only the small downsampled levels are materialized.
+    """
+
+    page = tiff.pages[channel]
+
+    try:
+        level0 = tifffile.memmap(tiff_path, page=channel, mode='r')
+        if level0.ndim != 2:
+            raise ValueError('not a single-plane page')
+        level1 = np.ascontiguousarray(level0[::4, ::4])
+        level0 = da.from_array(level0, chunks=(2048, 2048), name=False)
+    except Exception:
+        if page.is_tiled or len(page.dataoffsets) > 1:
+            level0 = da.from_zarr(zarr.open(page.aszarr(), mode='r'))
+            level1 = level0[::4, ::4].compute()
         else:
+            # a single compressed strip cannot be read piecewise
+            img = page.asarray()
+            level1 = np.ascontiguousarray(img[::4, ::4])
+            level0 = da.from_array(img, name=False)
 
-            img = tiff.pages[channel].asarray()
+    pyramid = [level0] + [
+        da.from_array(z, name=False)
+        for z in (level1, level1[::4, ::4], level1[::16, ::16])
+    ]
 
-            pyramid = [img[::4**i, ::4**i] for i in range(4)]
+    return pyramid
 
-            pyramid = [da.from_array(z) for z in pyramid]
 
-            min_val = pyramid[-1].min()
-            max_val = pyramid[-1].max()
+def single_channel_pyramid(tiff_path, channel):
 
-        max_val = max(max_val, min_val + 1)
-        vmin, vmax = da.compute(min_val, max_val)
-        
-        return pyramid, vmin, vmax, scale, units
+    tiff, scale, units = open_tiff(tiff_path)
 
+    software = tiff.pages[0].software or ''
+
+    if 'Faas' not in software:
+        levels = tiff.series[0].levels if len(tiff.series[0].levels) > 1 else None
     else:  # support legacy OME-TIFF format
+        levels = tiff.series if len(tiff.series) > 1 else None
 
-        if len(tiff.series) > 1:
+    if levels is not None:
+        pyramid = [
+            da.from_zarr(zarr.open(s[channel].aszarr(), mode='r')) for s in levels
+        ]
+    else:
+        pyramid = _flat_image_pyramid(tiff, tiff_path, channel)
 
-            pyramid = [zarr.open(s[channel].aszarr()) for s in tiff.series]
+    min_val = pyramid[-1].min()
+    max_val = pyramid[-1].max()
+    max_val = max(max_val, min_val + 1)
+    vmin, vmax = da.compute(min_val, max_val)
 
-            pyramid = [da.from_zarr(z) for z in pyramid]
+    return pyramid, vmin, vmax, scale, units
 
-            min_val = pyramid[-1].min()
-            max_val = pyramid[-1].max()
 
-        else:
-            img = tiff.pages[channel].asarray()
+def read_segmentation(self, check, sample):
+    """Read a sample's segmentation outlines as a pyramid.
 
-            pyramid = [img[::4**i, ::4**i] for i in range(4)]
+    Returns (pyramid, min, max, scale, units) like single_channel_pyramid().
+    If the sample has no segmentation outlines file, pyramid/min/max are None
+    and the pixel scale/units are taken from the sample's image instead, so
+    that callers can simply skip adding the outlines layer.
+    """
 
-            pyramid = [da.from_array(z) for z in pyramid]
+    file_path = get_filepath(self, check, sample, 'SEG')
+    if file_path:
+        return single_channel_pyramid(file_path, channel=0)
 
-            min_val = pyramid[-1].min()
-            max_val = pyramid[-1].max()
+    _, scale, units = open_tiff(get_filepath(self, check, sample, 'TIF'))
+    return None, None, None, scale, units
 
-        max_val = max(max_val, min_val + 1)
-        vmin, vmax = da.compute(min_val, max_val)
-        
-        return pyramid, vmin, vmax, scale, units
+
+def remove_layer(viewer, name):
+    """Remove the named layer from the Napari viewer if it exists."""
+
+    if name in viewer.layers:
+        viewer.layers.remove(viewer.layers[name])
 
 
 def matplotlib_warnings(fig):
@@ -1152,6 +1256,49 @@ def upscale(raw_im, target_im):
     )
 
 
+def _nearest_source_index(n_out, n_in):
+    """Source index of each of n_out nearest-neighbor-upscaled pixels.
+
+    Mirrors the pixel mapping of upscale() (skimage.transform.resize with
+    order=0) so low-resolution masks can be queried without upscaling them.
+    """
+
+    # (i + 0.5) * (n_in / n_out) - 0.5, rounded half up
+    idx = np.floor((np.arange(n_out) + 0.5) * (n_in / n_out)).astype(np.intp)
+    return np.clip(idx, 0, n_in - 1)
+
+
+def upscale_mask(mask, shape):
+    """Nearest-neighbor upscale of a 2D mask to shape, keeping the mask dtype.
+
+    Equivalent to upscale() but without the intermediate float64 image
+    (8 bytes/pixel), which is prohibitive for whole-slide images.
+    """
+
+    mask = np.asarray(mask)
+    rows = _nearest_source_index(shape[0], mask.shape[0])
+    cols = _nearest_source_index(shape[1], mask.shape[1])
+    return mask[rows][:, cols]
+
+
+def sample_mask(mask, shape, ys, xs):
+    """Values of mask (upscaled to shape) at pixel coordinates (ys, xs).
+
+    Equivalent to upscale_mask(mask, shape)[ys, xs] but never materializes
+    the full-resolution mask.
+    """
+
+    mask = np.asarray(mask)
+    ys = np.asarray(ys)
+    xs = np.asarray(xs)
+    if ys.size and (ys.min() < -shape[0] or ys.max() >= shape[0] or
+                    xs.min() < -shape[1] or xs.max() >= shape[1]):
+        raise IndexError('cell centroid lies outside of the image bounds')
+    rows = _nearest_source_index(shape[0], mask.shape[0])[ys]
+    cols = _nearest_source_index(shape[1], mask.shape[1])[xs]
+    return mask[rows, cols]
+
+
 @dataclass
 class ArtifactInfo():
     params: Dict
@@ -1165,10 +1312,37 @@ class ArtifactInfo():
         
     def update_mask(self, new_mask):
         
+        # the layer displays the low-resolution mask directly (stretched over
+        # the image by the layer scale), so no full-resolution copy is made
         self.mask = new_mask
-        self.artifact_layer.data = upscale(self.mask, 
-                                           self.artifact_layer.data)
+        self.artifact_layer.data = self.mask
         self.artifact_layer.refresh()
+
+    def _layer_geometry(self, viewer, loaded_ims, abx_channel):
+        """Scale/translate/units that overlay a low-res mask on its image."""
+
+        full_shape = np.array(loaded_ims[abx_channel][0].shape[-2:], dtype=float)
+        factor = full_shape / np.array(self.mask.shape[-2:], dtype=float)
+
+        base_scale = np.ones(2)
+        units = None
+        try:
+            image_layer = viewer.layers[abx_channel]
+            base_scale = np.asarray(image_layer.scale, dtype=float)[-2:]
+            units = getattr(image_layer, 'units', None)
+        except Exception:
+            pass
+
+        geometry = {
+            'image_scale': base_scale,
+            'mask_scale': base_scale * factor,
+            # align the centers of the mask pixels with the image
+            # pixels that they cover
+            'mask_translate': base_scale * (factor - 1) / 2,
+        }
+        kwargs = {} if units is None else {'units': units}
+
+        return geometry, kwargs
 
     def bind_listener_seeds(self, viewer, global_state, tolerance_spinbox):
         
@@ -1226,21 +1400,29 @@ class ArtifactInfo():
             ids = list(self.seeds.keys())
         else:
             seeds = ids = []
+        geometry, kwargs = self._layer_geometry(viewer, loaded_ims, abx_channel)
         self.seed_layer = viewer.add_points(
             seeds * (2**self.params['downscale']), name=layer_name[abx_channel + '_seeds'],
             face_color=[1, 0, 0, 1], border_color=[0, 0, 0, 0],
             size=int(max(*self.mask.shape) * (2**self.params['downscale']) / 100),
-            features={'id': ids, 'tol': self.tols}, visible=False)
+            features={'id': ids, 'tol': self.tols}, visible=False,
+            scale=geometry['image_scale'], **kwargs)
         self.features = self.seed_layer.features
         self.seed_layer.metadata['abx_channel'] = abx_channel
         self.seed_layer.metadata['downscale'] = self.params['downscale']
 
     def render_mask(self, viewer, loaded_ims, layer_name, abx_channel):
         
-        grayscale = upscale(self.mask > 0, loaded_ims[abx_channel][0])
+        # Show the low-resolution mask stretched over the image rather than
+        # upscaling it to full resolution, which costs gigabytes of RAM per
+        # channel for whole-slide images.
+        geometry, kwargs = self._layer_geometry(viewer, loaded_ims, abx_channel)
         self.artifact_layer = viewer.add_image(
-            grayscale, name=layer_name[abx_channel + '_mask'],
-            opacity=0.5, visible=False, blending='additive'
+            self.mask > 0, name=layer_name[abx_channel + '_mask'],
+            opacity=0.5, visible=False, blending='additive',
+            interpolation2d='nearest',
+            scale=geometry['mask_scale'], translate=geometry['mask_translate'],
+            **kwargs
         )
         self.artifact_layer.metadata['abx_channel'] = abx_channel
 

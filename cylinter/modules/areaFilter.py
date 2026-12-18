@@ -25,7 +25,7 @@ from qtpy.QtCore import QTimer
 
 from ..utils import (
     input_check, read_markers, marker_channel_number, sort_qc_report, 
-    single_channel_pyramid, get_filepath, reorganize_dfcolumns, compute_gmm 
+    single_channel_pyramid, get_filepath, reorganize_dfcolumns, compute_gmm, read_segmentation, remove_layer
 )
 
 logger = logging.getLogger(__name__)
@@ -53,15 +53,15 @@ def callback(self, viewer, sample, samples_to_run, data, initial_callback, selec
         viewer.layers.clear()
 
         # read segmentation outlines and add to Napari viewer
-        file_path = get_filepath(self, check, sample, 'SEG')
-        seg, min, max, scale, units = single_channel_pyramid(
-            file_path, channel=0
+        seg, min, max, scale, units = read_segmentation(
+            self, check, sample
         )
-        viewer.add_image(
-            seg, rgb=False, visible=False, colormap='gray', opacity=0.5,
-            name='segmentation', scale=scale, units=units, 
-            contrast_limits=(min, max)
-        )
+        if seg is not None:
+            viewer.add_image(
+                seg, rgb=False, visible=False, colormap='gray', opacity=0.5,
+                name='segmentation', scale=scale, units=units, 
+                contrast_limits=(min, max)
+            )
 
         # read DNA1 and add to Napari viewer
         file_path = get_filepath(self, check, sample, 'TIF')
@@ -112,7 +112,11 @@ def callback(self, viewer, sample, samples_to_run, data, initial_callback, selec
         ax2 = ax.twinx()
         
         # grab sample data
-        group = data[data['Sample'] == sample].copy()
+        # (only the columns used below, rather than a copy of every column)
+        group = data.loc[
+            data['Sample'] == sample,
+            ['Area', self.yCoordinateCol, self.xCoordinateCol]
+        ].copy()
 
         # avoiding log(0) errors
         group['Area'] = group['Area'] + 0.001  
@@ -223,8 +227,7 @@ def callback(self, viewer, sample, samples_to_run, data, initial_callback, selec
             # remove existing centroids and
             # plot new centroid selection in Napari window
             if not centroids.empty:
-                if len(viewer.layers) == 3:
-                    viewer.layers.pop(2)
+                remove_layer(viewer, 'Area')
                 viewer.add_points(
                     centroids, name='Area',
                     properties=point_properties,
@@ -420,7 +423,7 @@ def areaFilter(data, self, args):
         sys.exit()
 
     # initialize Napari viewer
-    viewer = napari.Viewer(title='CyLinter')
+    viewer = napari.Viewer(title='CyLinter (Area Filter)')
 
     # generate arbitrary sample selection Qt widget
     selection_widget = QtWidgets.QWidget()
@@ -492,17 +495,32 @@ def areaFilter(data, self, args):
     if not os.path.exists(plot_dir):
         os.mkdir(plot_dir)
     
+    # Apply the cutoffs stored in the QC report to ALL samples, not just
+    # those thresholded during the current session. Otherwise, re-running
+    # this module with previously saved cutoffs (or resuming an interrupted
+    # session) would silently leave the earlier samples unfiltered.
     idxs_to_drop = {}
-    for sample in samples_to_run:
-        group = data[data['Sample'] == sample]
+    for sample in samples:
+
+        try:
+            lowerCutoff, upperCutoff = qc_report['areaFilter'][sample]
+            float(lowerCutoff), float(upperCutoff)
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                f'No cutoffs found in QC report for sample {sample}; '
+                'its cells are left unfiltered. Re-run the areaFilter '
+                'module to assign cutoffs.'
+            )
+            continue
+        # log-transformed values for the cells of the current sample
+        values = np.log(data.loc[data['Sample'] == sample, 'Area'])
         
-        lowerCutoff, upperCutoff = qc_report['areaFilter'][sample]
 
         # select all data points if sliders were not adjusted
         if lowerCutoff == upperCutoff:
             logger.info(f'All data points selected for sample {sample}.')
-            lowerCutoff = np.log(group[self.counterstainChannel]).min()
-            upperCutoff = np.log(group[self.counterstainChannel]).max()
+            lowerCutoff = values.min()
+            upperCutoff = values.max()
         else:
             logger.info(
                 f'Applying cutoffs ({lowerCutoff:.3f}, '
@@ -513,21 +531,19 @@ def areaFilter(data, self, args):
         fig, ax = plt.subplots()
 
         n, bins, patches = plt.hist(
-            np.log(group['Area']), bins=self.numBinsArea,
+            values, bins=self.numBinsArea,
             density=False, color='b', ec='none',
             alpha=0.5, histtype='stepfilled',
             range=None, label='before'
         )
 
         # apply lower and upper cutoffs
-        group_filtered = group.copy()[
-            (np.log(group['Area']) > lowerCutoff) & 
-            (np.log(group['Area']) < upperCutoff)
-        ]
+        values_filtered = values[
+            (values > lowerCutoff) & (values < upperCutoff)]
 
         # plot cell segmentation area histogram AFTER filtering
         plt.hist(
-            np.log(group_filtered['Area']), bins=bins,
+            values_filtered, bins=bins,
             density=False, color='r', ec='none', 
             alpha=0.5, histtype='stepfilled',
             range=None, label='after'
@@ -557,36 +573,16 @@ def areaFilter(data, self, args):
         plt.savefig(os.path.join(plot_dir, f'{sample}.pdf'))
         plt.close('all')
 
-        # isolate sample data to drop
-        data_to_drop = group.copy()[
-            (np.log(group['Area']) < lowerCutoff) | 
-            (np.log(group['Area']) > upperCutoff)
-        ]
+        # isolate sample data to drop (cells are identified by their
+        # unique dataframe index)
+        idxs_to_drop[sample] = values.index[
+            (values < lowerCutoff) | (values > upperCutoff)]
 
-        if not data_to_drop.empty:
-            # create column of unique IDs for cells to drop from current sample
-            data_to_drop['handle'] = (
-                data_to_drop['CellID'].map(str) + '_' + data_to_drop['Sample']
-            )
-
-            # add IDs to idxs_to_drop dictionary
-            idxs_to_drop[sample] = data_to_drop['handle']
-        else:
-            idxs_to_drop[sample] = pd.Series()
-    
-    # create a column of unique IDs for cells in the full dataframe
-    data['handle'] = data['CellID'].map(str) + '_' + data['Sample']
-
-    # create an overall list of indices to drop from the dataframe
-    total_indices_to_drop = []
-    for k, v in idxs_to_drop.items():
-        total_indices_to_drop.extend(v)
-
-    # isolate cells not in total_indices_to_drop
-    data = data[~data['handle'].isin(total_indices_to_drop)].copy()
-
-    # drop unique ID column
-    data.drop(columns='handle', inplace=True)
+    # drop the selected cells from the dataframe
+    total_indices_to_drop = np.concatenate(
+        [np.asarray(v) for v in idxs_to_drop.values()] or [[]]
+    )
+    data = data[~data.index.isin(total_indices_to_drop)]
 
     data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding, self)
 
