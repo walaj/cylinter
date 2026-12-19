@@ -123,7 +123,8 @@ Helpers added by this fork (prefer them over re-implementing):
 Kept outside the repo in `~/data/cylinter_test/` (not in git):
 `smoke_mcmicro/` and `p201_mcmicro/` (MCMICRO WSI layout: `<inDir>/markers.csv`
 and `<inDir>/<sample>/{markers.csv,quantification,registration,segmentation,qc}`),
-configs `smoke_*.yml` / `p201_cellRing.yml`, and `upstream_ref/` (git worktree
+configs `smoke_*.yml` / `p201_cellRing.yml`, (copies with placeholder paths
+are in `examples/`, described in the README), and `upstream_ref/` (git worktree
 of upstream with the reference fix). Sources: public image and channel names
 under `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/`;
 tables and masks from the fork owner's MCMICRO runs (private storage).
