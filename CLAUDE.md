@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (29 tests; new helpers are checked against reference implementations of
+  (44 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -89,11 +89,13 @@ Helpers added by this fork (prefer them over re-implementing):
 `read_segmentation`, `remove_layer`, `single_channel_pyramid` /
 `image_shape` / `open_tiff` (cached handles, memory-mapped flat TIFFs),
 `upscale_mask` / `sample_mask` (pixel-exact match to `upscale`),
-`prune_outliers`.
+`shapes_contain` (ROI test at cell centroids, rasterized in strips;
+`shapes_to_mask` is the full-image reference), `prune_outliers`.
 
 ## What has been done
 
-- Seg/mask optional; config file may live outside the input folder; old
+- Seg/mask optional (standard and MCMICRO layouts; s3seg writes outlines
+  for one object only, so `cellRing` keys have none); config file may live outside the input folder; old
   configs without `xCoordinateCol`/`yCoordinateCol`/`pixelSize` load.
 - Memory: column-selective CSV import, single-pass outlier pruning, metaQC
   reads checkpoints lazily, artifact masks applied and displayed at native
@@ -108,14 +110,42 @@ Helpers added by this fork (prefer them over re-implementing):
   cycleCorrelation 6.2 -> 4.9, selectROIs 8.3 -> 7.8; PCA, setContrast,
   gating, logTransform unchanged.
 
+- Real data, headless (Dec 2026), MCMICRO WSI layout, checkpoints identical
+  to the reference for aggregateData through gating: exemplar-001 (8,665
+  cells) and LSP30858_P201 (64 channels, 56,200 x 62,149 px, 299 GB image,
+  429,046 cells, `cellRing` key). P201 peak RSS, upstream -> fork:
+  selectROIs 16.8 -> 2.2 GB (ROIs were rasterized into a full-image mask),
+  metaQC 2.6 -> 0.8, aggregateData 1.9 -> 1.1, pruneOutliers 2.1 -> 1.2,
+  cycleCorrelation 3.0 -> 2.2.
+
+## Real test data
+
+Kept outside the repo in `~/data/cylinter_test/` (not in git):
+`smoke_mcmicro/` and `p201_mcmicro/` (MCMICRO WSI layout: `<inDir>/markers.csv`
+and `<inDir>/<sample>/{markers.csv,quantification,registration,segmentation,qc}`),
+configs `smoke_*.yml` / `p201_cellRing.yml`, and `upstream_ref/` (git worktree
+of upstream with the reference fix). Sources: public image and channel names
+under `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/`;
+tables and masks from the fork owner's MCMICRO runs (private storage).
+
+- MCMICRO's `markers.csv` there is headerless; CyLinter needs
+  `channel_number,cycle_number,marker_name`, with `marker_name` equal to the
+  table's column headers (repeats carry `_1`/`_2`; four P201 names end in a
+  space: `LysozymeC `, `DNA10 `, `DNA7 `, `ARG1 `).
+- Upstream cannot run a `cellRing` key (no outlines file); to get a
+  reference, temporarily symlink the mask as
+  `qc/s3seg/unmicst-<sample>/cellRingOutlines.ome.tif`.
+
 ## Not yet done / open questions
 
-- **No real data has been run.** Everything above is synthetic. Next step:
-  run a real dataset end to end, interactively.
+- **Real data has only been run headlessly** (mocked viewer, cutoffs seeded
+  from table percentiles, no artifact masks). Next step: run P201
+  interactively. clustering, clustermap, frequencyStats and curateThumbnails
+  have not been run on real data.
 - Interactive paths are untested by a human: sliders, ROI drawing, artifact
   detection tools, gating, the pruneOutliers and metaQC GUIs. Only a
   mocked-viewer run and one hidden-viewer check of the artifact overlay.
-- MCMICRO-layout inputs were not exercised (code kept as upstream).
+- MCMICRO TMA layout (`dearray/`) was not exercised.
 - `gating` with real gates and `curateThumbnails` output were not compared
   against upstream (thumbnails only checked to run).
 - Not yet profiled for memory: PCA, gating, clustering, clustermap,

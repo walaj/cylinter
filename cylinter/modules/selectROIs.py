@@ -24,7 +24,8 @@ from magicgui.widgets import ComboBox, SpinBox, Container, Button, CheckBox
 from ..utils import (
     input_check, read_markers, get_filepath, marker_channel_number,
     sort_qc_report, single_channel_pyramid, triangulate_ellipse,
-    reorganize_dfcolumns, upscale_mask, sample_mask, image_shape, open_tiff, ArtifactInfo, artifact_detector_v3
+    reorganize_dfcolumns, upscale_mask, sample_mask, shapes_contain, image_shape, open_tiff,
+    ArtifactInfo, artifact_detector_v3
 )
 
 logger = logging.getLogger(__name__)
@@ -906,56 +907,15 @@ def selectROIs(data, self, args):
             # data are loaded
             ih, iw = image_shape(get_filepath(self, check, sample, 'TIF'))
 
-            # create pillow image to convert into boolean mask
-            def shape_layer_to_mask(layer_data):
-                
-                img = Image.new('L', (iw, ih))
-
-                for shape_type, verts in layer_data:
-
-                    # snap any floating point verts to array
-                    selection_verts = np.round(verts).astype(int)  
-
-                    if shape_type == 'ellipse':
-
-                        vertices, triangles = triangulate_ellipse(
-                            selection_verts
-                        )
-
-                        # flip 2-tuple coordinates returned by
-                        # triangulate_ellipse() to draw image mask
-                        vertices = [tuple(reversed(tuple(i)))
-                                    for i in vertices]
-
-                        # update pillow image with polygon
-                        ImageDraw.Draw(img).polygon(
-                            vertices, outline=1, fill=1
-                        )
-
-                    else:
-                        vertices = list(tuple(
-                            zip(selection_verts[:, 1],
-                                selection_verts[:, 0])
-                        ))
-
-                        # update pillow image with polygon
-                        ImageDraw.Draw(img).polygon(
-                            vertices, outline=1, fill=1)
-
-                # convert pillow image into boolean numpy array
-                mask = np.array(img, dtype=bool)
-                
-                return mask
-
             if sample in extra_layers['ROI']:
 
                 logger.info(f'Generating ROI mask(s) for sample: {sample}')
 
-                # use numpy fancy indexing to get centroids
-                # where boolean mask is True
-                ROI_mask = shape_layer_to_mask(extra_layers['ROI'][sample])
-                sample_data['inter1'] = ROI_mask[ys, xs]
-                del ROI_mask
+                # test centroids against the ROIs without allocating a
+                # full-resolution mask
+                sample_data['inter1'] = shapes_contain(
+                    extra_layers['ROI'][sample], (ih, iw), ys, xs
+                )
             
             else:
                 logger.info(f'No ROIs selected for sample: {sample}')
@@ -980,10 +940,10 @@ def selectROIs(data, self, args):
 
                 if autoArtifactDetectionUsed:
                     if self.artifactDetectionMethod == 'MLP':
-                        ROI2_mask = shape_layer_to_mask(
-                            extra_layers['ROI2'][sample]
+                        in_ROI2 = shapes_contain(
+                            extra_layers['ROI2'][sample], (ih, iw), ys, xs
                         )
-                        inter2 = ~ROI2_mask[ys, xs] & (
+                        inter2 = ~in_ROI2 & (
                             global_state.artifact_mask != 1) & \
                             (global_state.artifact_proba > 
                              global_state.artifact_detection_threshold)
