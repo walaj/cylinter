@@ -125,11 +125,14 @@ Kept outside the repo in `~/data/cylinter_test/` (not in git):
 and `<inDir>/<sample>/{markers.csv,quantification,registration,segmentation,qc}`),
 configs `smoke_*.yml` / `p201_cellRing.yml`, (copies with placeholder paths
 are in `examples/`, described in the README), and `upstream_ref/` (git worktree
-of upstream with the reference fix). Sources: public image and channel names
+of upstream with the reference fix). Sources: image and channel names
 under `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/`;
-tables and masks from the fork owner's MCMICRO runs (private storage).
+P201 tables, masks, nucleiRing outlines and CyLinter-format `markers.csv`
+are public in `gs://wala-lab-public/cylinter/p201_mcmicro/` (already in the
+layout above; world-readable, so every download is billed egress). The
+exemplar's MCMICRO output is only on the owner's private storage.
 
-- MCMICRO's `markers.csv` there is headerless; CyLinter needs
+- MCMICRO's own `markers.csv` for these runs is headerless; CyLinter needs
   `channel_number,cycle_number,marker_name`, with `marker_name` equal to the
   table's column headers (repeats carry `_1`/`_2`; four P201 names end in a
   space: `LysozymeC `, `DNA10 `, `DNA7 `, `ARG1 `).

@@ -66,13 +66,43 @@ Two worked examples are in [`examples/`](examples):
 | MCMICRO `exemplar-001` | 12 channels, 3,138 x 2,511 px, 175 MB | 8,665 | `exemplar-001_mcmicro.yml`, `exemplar-001_markers.csv` |
 | `LSP30858_P201` whole slide | 64 channels, 56,200 x 62,149 px, 299 GB | 429,046 | `LSP30858_P201_mcmicro.yml`, `LSP30858_P201_markers.csv` |
 
-The `LSP30858_P201` image is public
-([OME-TIFF](https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/registration/LSP30858_P201.ome.tif),
-[table](https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/quantification/LSP30858_P201--unmicst_cellRing.csv),
-[mask](https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/segmentation/unmicst-LSP30858_P201/cellRing.ome.tif));
-use a table and mask from the same MCMICRO run together. To run an example,
-copy its config, replace `/path/to` in `inDir` and `outDir`, copy its markers
-file to `<inDir>/markers.csv` and `<inDir>/<sample>/markers.csv`, then:
+To run an example, copy its config and replace `/path/to` in `inDir` and
+`outDir`. The `LSP30858_P201` inputs are public and already arranged in the
+layout above, so no files need renaming:
+
+* MCMICRO output (tables, masks, outlines and `markers.csv`; 72 GB in total)
+  is in `gs://wala-lab-public/cylinter/p201_mcmicro/`, also readable over
+  HTTPS at `https://storage.googleapis.com/wala-lab-public/cylinter/p201_mcmicro/`.
+* The 299 GB image is at
+  `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/registration/LSP30858_P201.ome.tif`.
+
+```bash
+# smallest working set for the example config: markers, the cellRing table
+# (0.6 GB) and the cellRing mask (19 GB)
+G=https://storage.googleapis.com/wala-lab-public/cylinter/p201_mcmicro
+S=LSP30858_P201
+mkdir -p p201_mcmicro/$S/{registration,quantification,segmentation/unmicst-$S}
+cd p201_mcmicro
+curl -o markers.csv $G/markers.csv
+curl -o $S/markers.csv $G/$S/markers.csv
+curl -o $S/quantification/$S--unmicst_cellRing.csv \
+     $G/$S/quantification/$S--unmicst_cellRing.csv
+curl -o $S/segmentation/unmicst-$S/cellRing.ome.tif \
+     $G/$S/segmentation/unmicst-$S/cellRing.ome.tif
+
+# the image (299 GB; aria2c resumes and downloads in parallel)
+aria2c -c -x 8 -s 8 -d $S/registration \
+    https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/registration/LSP30858_P201.ome.tif
+
+# or everything in the bucket (adds the nucleiRing and cytoRing tables and
+# masks and the nucleiRing outlines):
+# gcloud storage cp -r gs://wala-lab-public/cylinter/p201_mcmicro .
+```
+
+For `exemplar-001`, run [MCMICRO](https://mcmicro.org) on its `exemplar-001`
+dataset, arrange the results as above,
+and copy `examples/exemplar-001_markers.csv` to `<inDir>/markers.csv` and
+`<inDir>/exemplar-001/markers.csv`. Then install and run CyLinter:
 
 ```bash
 # install once, from the repository root (Python 3.11-3.13)
