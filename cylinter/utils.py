@@ -181,10 +181,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}", 
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation outlines for sample {sample_name} '
-                                'not found.'
-                                )
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation outlines for sample {sample_name} not found; '
+                        'continuing without them.'
+                    )
                 
                 try:
                     glob.glob(
@@ -192,10 +192,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}",
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation mask for sample {sample_name} '
-                                'not found.'
-                                )
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation mask for sample {sample_name} not found; '
+                        'continuing without it.'
+                    )
 
             markers_filepath = os.path.join(self.inDir, 'markers.csv')
             return 'mcmicro_TMA', markers_filepath
@@ -251,10 +251,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}", 
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation outlines for sample {sample_name} '
-                                'not found.'
-                                )
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation outlines for sample {sample_name} not found; '
+                        'continuing without them.'
+                    )
                 
                 try:
                     glob.glob(
@@ -262,9 +262,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}",
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation mask for sample {sample_name} '
-                                'not found.')
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation mask for sample {sample_name} not found; '
+                        'continuing without it.'
+                    )
 
             # check that all markers.csv files are identical (if not, which is one is correct?)
             if not all(markers.equals(markers_list[0]) for markers in markers_list):
@@ -323,11 +324,18 @@ def _input_check(self):
     return 'standard', markers_filepath
 
 
+def _first_match(pattern):
+    """Return the first path matching a glob pattern, or None."""
+
+    matches = sorted(glob.glob(pattern))
+    return matches[0] if matches else None
+
+
 def get_filepath(self, check, sample, file_type):
     """Return the path to a sample's input file.
 
-    In the standard layout, None is returned (rather than raising) when an
-    optional segmentation outline ("SEG") or mask ("MASK") file is absent.
+    None is returned (rather than raising) when an optional segmentation
+    outline ("SEG") or mask ("MASK") file is absent.
     """
 
     sampleMetadata_key = next(
@@ -362,15 +370,15 @@ def get_filepath(self, check, sample, file_type):
             file_path = glob.glob(
                 os.path.join(self.inDir, 'dearray', f"{sample_name}.*tif"))[0]
         if file_type == 'SEG':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, 'qc/s3seg',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
         if file_type == 'MASK':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, 'segmentation',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
 
     elif check == 'mcmicro_WSI':
         sample_name = sampleMetadata_key.split('--')[0]
@@ -385,15 +393,15 @@ def get_filepath(self, check, sample, file_type):
             file_path = glob.glob(
                 os.path.join(self.inDir, sample_name, 'registration', f"{sample_name}.*tif"))[0]
         if file_type == 'SEG':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, sample_name, 'qc/s3seg',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
         if file_type == 'MASK':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, sample_name, 'segmentation',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
 
     return file_path
 

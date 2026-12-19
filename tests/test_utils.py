@@ -174,6 +174,56 @@ def test_non_standard_layout_with_plain_keys_aborts(tmp_path):
         utils.input_check(make_qc(tmp_path))
 
 
+def make_mcmicro_wsi(tmp_path, outlines=('nucleiRing',), masks=('nucleiRing', 'cellRing')):
+    markers = pd.DataFrame({
+        'channel_number': [1, 2], 'cycle_number': [1, 1], 'marker_name': ['DNA1', 'CD3']})
+    markers.to_csv(tmp_path / 'markers.csv', index=False)
+    sample = tmp_path / 'S1'
+    for sub in ('quantification', 'registration', 'qc/s3seg/unmicst-S1',
+                'segmentation/unmicst-S1'):
+        (sample / sub).mkdir(parents=True)
+    markers.to_csv(sample / 'markers.csv', index=False)
+    (sample / 'registration' / 'S1.ome.tif').write_bytes(b'')
+    for obj in ('nucleiRing', 'cellRing'):
+        (sample / 'quantification' / f'S1--unmicst_{obj}.csv').write_bytes(b'')
+    for obj in outlines:
+        (sample / 'qc/s3seg/unmicst-S1' / f'{obj}Outlines.ome.tif').write_bytes(b'')
+    for obj in masks:
+        (sample / 'segmentation/unmicst-S1' / f'{obj}.ome.tif').write_bytes(b'')
+    return tmp_path
+
+
+def test_mcmicro_wsi_layout(tmp_path):
+    make_mcmicro_wsi(tmp_path)
+    qc = types.SimpleNamespace(
+        inDir=str(tmp_path), sampleNames={'S1--unmicst_nucleiRing': 'S1'})
+    layout, markers_path = utils.input_check(qc)
+    assert layout == 'mcmicro_WSI'
+    assert markers_path == os.path.join(str(tmp_path), 'S1', 'markers.csv')
+    assert utils.get_filepath(qc, layout, 'S1', 'CSV').endswith(
+        'quantification/S1--unmicst_nucleiRing.csv')
+    assert utils.get_filepath(qc, layout, 'S1', 'TIF').endswith('registration/S1.ome.tif')
+    assert utils.get_filepath(qc, layout, 'S1', 'SEG').endswith('nucleiRingOutlines.ome.tif')
+    assert utils.get_filepath(qc, layout, 'S1', 'MASK').endswith('nucleiRing.ome.tif')
+
+
+def test_mcmicro_outlines_and_masks_are_optional(tmp_path):
+    # s3seg writes outlines for one object only (e.g. nucleiRingOutlines), so
+    # a cellRing key has a table and mask but no outlines
+    make_mcmicro_wsi(tmp_path, masks=('cellRing',))
+    qc = types.SimpleNamespace(
+        inDir=str(tmp_path), sampleNames={'S1--unmicst_cellRing': 'S1'})
+    layout, _ = utils.input_check(qc)
+    assert layout == 'mcmicro_WSI'
+    assert utils.get_filepath(qc, layout, 'S1', 'SEG') is None
+    assert utils.get_filepath(qc, layout, 'S1', 'MASK').endswith('cellRing.ome.tif')
+
+    qc = types.SimpleNamespace(
+        inDir=str(tmp_path), sampleNames={'S1--unmicst_nucleiRing': 'S1'})
+    layout, _ = utils.input_check(qc)
+    assert utils.get_filepath(qc, layout, 'S1', 'MASK') is None
+
+
 # --------------------------------------------------------------------------
 # image reading
 
