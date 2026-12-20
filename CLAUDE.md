@@ -16,6 +16,8 @@ less memory, run faster, and tolerate missing `seg/` and `mask/` inputs —
   this fork's commits.
 - Add the upstream remote on a fresh clone:
   `git remote add upstream https://github.com/labsyspharm/cylinter.git`
+- `origin` is an HTTPS URL; if no HTTPS credential is stored, push over SSH:
+  `git push git@github.com:walaj/cylinter.git master`.
 
 History note: before Dec 2026 `master` was an older fork state (last commit
 `505db38`: 3 commits on a Dec-2024 upstream, no memory optimizations). Its
@@ -95,8 +97,9 @@ Helpers added by this fork (prefer them over re-implementing):
 ## What has been done
 
 - Seg/mask optional (standard and MCMICRO layouts; s3seg writes outlines
-  for one object only, so `cellRing` keys have none); config file may live outside the input folder; old
-  configs without `xCoordinateCol`/`yCoordinateCol`/`pixelSize` load.
+  for one object only, so `cellRing` keys have none); config file may live
+  outside the input folder; old configs without
+  `xCoordinateCol`/`yCoordinateCol`/`pixelSize` load.
 - Memory: column-selective CSV import, single-pass outlier pruning, metaQC
   reads checkpoints lazily, artifact masks applied and displayed at native
   low resolution, index-based row dropping, memory-mapped flat TIFFs.
@@ -109,7 +112,6 @@ Helpers added by this fork (prefer them over re-implementing):
   metaQC 8.2 -> 2.5, intensityFilter 5.4 -> 4.1, areaFilter 4.9 -> 3.8,
   cycleCorrelation 6.2 -> 4.9, selectROIs 8.3 -> 7.8; PCA, setContrast,
   gating, logTransform unchanged.
-
 - Real data, headless (Dec 2026), MCMICRO WSI layout, checkpoints identical
   to the reference for aggregateData through gating: exemplar-001 (8,665
   cells) and LSP30858_P201 (64 channels, 56,200 x 62,149 px, 299 GB image,
@@ -123,9 +125,14 @@ Helpers added by this fork (prefer them over re-implementing):
 Kept outside the repo in `~/data/cylinter_test/` (not in git):
 `smoke_mcmicro/` and `p201_mcmicro/` (MCMICRO WSI layout: `<inDir>/markers.csv`
 and `<inDir>/<sample>/{markers.csv,quantification,registration,segmentation,qc}`),
-configs `smoke_*.yml` / `p201_cellRing.yml`, (copies with placeholder paths
-are in `examples/`, described in the README), and `upstream_ref/` (git worktree
-of upstream with the reference fix). Sources: image and channel names
+configs `smoke_*.yml` / `p201_cellRing.yml` (headless runs, outputs in
+`out_*`; `_ref` = upstream) and `smoke_interactive.yml` /
+`p201_interactive.yml` (fresh `outDir`s for a human-driven run), and
+`upstream_ref/` (git worktree of upstream with the reference fix). Copies of
+the configs with placeholder paths are in `examples/`, described in the
+README; `tests/regression/mkcfg_mcmicro.py` and `seed_mcmicro.py` regenerate
+the configs, markers files and seeded reports. The data fills the disk
+(about 300 GB; under 50 GB was free afterwards). Sources: image and channel names
 under `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/`;
 P201 tables, masks, nucleiRing outlines and CyLinter-format `markers.csv`
 are public in `gs://wala-lab-public/cylinter/p201_mcmicro/` (already in the
