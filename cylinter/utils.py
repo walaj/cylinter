@@ -5,6 +5,7 @@ import glob
 import yaml
 import logging
 import functools
+import threading
 from dataclasses import dataclass
 from typing import Dict
 from uuid import uuid4
@@ -44,6 +45,10 @@ from sklearn.mixture import GaussianMixture
 from napari.utils.notifications import notification_manager, Notification, NotificationSeverity
 
 logger = logging.getLogger(__name__)
+
+# Open TIFFs are shared (see _open_tiff_cached), and parsing one while another
+# thread reads from it corrupts both. Only the browser interface uses threads.
+TIFF_LOCK = threading.RLock()
 
 SUPPORTED_EXTENSIONS = ['.csv']
 
@@ -539,7 +544,9 @@ def open_tiff(tiff_path):
         logger.info('Aborting; image file path is missing or empty.')
         sys.exit()
     try:
-        return _open_tiff_cached(str(tiff_path), os.path.getmtime(tiff_path))
+        with TIFF_LOCK:
+            return _open_tiff_cached(
+                str(tiff_path), os.path.getmtime(tiff_path))
     except Exception as e:
         logger.info(f'Aborting; unable to open TIFF file "{tiff_path}" ({e}).')
         sys.exit()
@@ -590,6 +597,12 @@ def _flat_image_pyramid(tiff, tiff_path, channel):
 
 
 def single_channel_pyramid(tiff_path, channel):
+
+    with TIFF_LOCK:
+        return _single_channel_pyramid(tiff_path, channel)
+
+
+def _single_channel_pyramid(tiff_path, channel):
 
     tiff, scale, units = open_tiff(tiff_path)
 

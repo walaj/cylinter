@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (45 tests; new helpers are checked against reference implementations of
+  (66 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -83,18 +83,26 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   pruneOutliers, metaQC, PCA, setContrast, gating, clustering, clustermap,
   frequencyStats, curateThumbnails.
 - User choices persist in `outDir/cylinter_report.yml`.
-- `cylinter/web/` — browser interface for intensityFilter and areaFilter
-  (branch `web-ui`). Run `.venv/bin/python -m cylinter.web config.yml` once
-  the selectROIs checkpoint exists, then continue with
-  `cylinter --module cycleCorrelation config.yml`.
-  - `session.py`: data, cutoffs, checkpoints. `server.py`: stdlib HTTP,
-    localhost only. `static/`: plain JS and WebGL2, no build step.
-  - Filtering is done by `apply_intensity_cutoffs` / `apply_area_cutoffs`,
-    which the napari modules also call. Keep it that way.
+- `cylinter/web/` — browser interface for selectROIs, intensityFilter,
+  areaFilter and cycleCorrelation (branch `web-ui`). Run
+  `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
+  nothing has been run yet. Continue with
+  `cylinter --module logTransform config.yml`.
+  - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
+    selections. `server.py`: stdlib HTTP, localhost only. `static/`: plain
+    JS and WebGL2, no build step.
+  - Filtering is done by `apply_roi_selections`, `apply_intensity_cutoffs`,
+    `apply_area_cutoffs` and `apply_cycle_cutoffs`, which the napari modules
+    also call. Keep it that way.
+  - Region edits are drafts on the server until saved. They are stored where
+    napari keeps them: shapes in the report, artifact masks in
+    `outDir/ROIs/masks/classical/*.pkl`. Only `classical` detection is
+    supported, not `MLP`.
+  - Image coordinates have the center of the first pixel at (0, 0).
   - Cells are sent sorted by log value, so kept cells are one contiguous
     run that the browser counts and draws without asking the server.
-  - `outDir/web_state.json` records which cutoffs made each checkpoint, to
-    flag output that is out of date.
+  - `outDir/web_state.json` records which choices made each checkpoint, to
+    flag output that is out of date, and which samples were reviewed.
 
 Helpers added by this fork (prefer them over re-implementing):
 `input_check` (cached), `get_filepath` (returns None for missing SEG/MASK),
@@ -137,6 +145,8 @@ Helpers added by this fork (prefer them over re-implementing):
   against upstream (thumbnails only checked to run).
 - Not yet profiled for memory: PCA, gating, clustering, clustermap,
   frequencyStats, and selectROIs' plotting stage (its remaining peak).
+- Threads (only `cylinter/web` has them) must hold `utils.TIFF_LOCK` while
+  reading from an open TIFF.
 - Pre-existing upstream issue left alone: undefined name `trans` in
   `utils.triangulate_ellipse`.
 - Owner decision pending: offer the bug fixes to upstream as a PR?

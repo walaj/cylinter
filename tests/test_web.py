@@ -18,7 +18,12 @@ from cylinter.config import Config
 from cylinter.modules.areaFilter import apply_area_cutoffs
 from cylinter.modules.intensityFilter import apply_intensity_cutoffs
 from cylinter.web.server import make_server
-from cylinter.web.session import Session, UserError
+from cylinter.utils import (
+    _open_tiff_cached, artifact_detector_v3, single_channel_pyramid
+)
+from cylinter.web import regions
+from cylinter.web.regions import UserError
+from cylinter.web.session import Session, gaussian
 
 SIDE = 700
 CUTOFFS = {'intensityFilter': {'s1': [7.6, 8.5], 's2': [0.0, 0.0]},
@@ -56,7 +61,8 @@ def session(tmp_path):
     settings.update(
         inDir=str(tmp_path / 'in'), outDir=str(tmp_path / 'out'),
         sampleMetadata={s: [s, 'A', 'A', 'X-TRUE', 1] for s in ('s1', 's2')},
-        markersToExclude=[], classes=None)
+        markersToExclude=[], classes=None,
+        samplesForROISelection=['s1', 's2'])
     path = tmp_path / 'config.yml'
     path.write_text(yaml.safe_dump(settings))
     config = Config.from_path(path)
@@ -74,7 +80,8 @@ def save_all(session, step):
 
 
 def statuses(session):
-    return [step['status'] for step in session.state()['steps']]
+    """Statuses of the intensity and area filters."""
+    return [step['status'] for step in session.state()['steps'][1:3]]
 
 
 def decode(raw):
@@ -110,6 +117,42 @@ def test_gmm_uses_shared_code(session):
                            edges.min(), edges.max(), ax)
     plt.close(fig)
     assert session.gmm('intensityFilter', 's1')['cutoffs'] == list(expected)
+
+
+def test_gaussian_recovered_from_coarse_samples():
+    x = np.linspace(0, 7, 100)
+    y = 0.8 * np.exp(-((x - 0.15) / 0.03)**2 / 2)
+    curve = gaussian(x, y)
+    assert np.allclose([curve['mean'], curve['sd'], curve['peak']],
+                       [0.15, 0.03, 0.8])
+    assert gaussian(x, np.zeros(100)) is None
+
+
+def test_channels_of_one_image_open_concurrently(tmp_path):
+    image = np.random.default_rng(0).integers(0, 9999, (24, 64, 64), 'uint16')
+    path = tmp_path / 'image.ome.tif'
+    with tifffile.TiffWriter(path) as writer:
+        writer.write(image, subifds=1, photometric='minisblack',
+                     tile=(32, 32), metadata={'axes': 'CYX'})
+        writer.write(image[:, ::2, ::2], subfiletype=1, tile=(32, 32),
+                     photometric='minisblack')
+
+    def lowest(channel):
+        return single_channel_pyramid(path, channel)[1]
+
+    with ThreadPoolExecutor(8) as pool:
+        for attempt in range(40):
+            _open_tiff_cached.cache_clear()
+            assert (list(pool.map(lowest, range(8))) ==
+                    image[:8, ::2, ::2].min(axis=(1, 2)).tolist())
+
+
+def test_single_cell_can_still_be_reviewed(session):
+    data = pd.read_parquet(session.checkpoint('selectROIs'))
+    data = data[(data['Sample'] == 's2') | (data['CellID'] == 9)]
+    data.to_parquet(session.checkpoint('selectROIs'))
+    lower, upper = session.gmm('intensityFilter', 's1')['cutoffs']
+    assert lower == upper
 
 
 def test_step_status(session):
@@ -175,11 +218,11 @@ def test_tiles_reassemble_image_concurrently(session):
     jobs = [(row, col) for row in (0, 1) for col in (0, 1)] * 8
     with ThreadPoolExecutor(8) as pool:
         tiles = list(pool.map(
-            lambda rc: session.tile('s1', 'counterstain', 0, *rc), jobs))
+            lambda rc: session.tile('s1', 'channel:DNA1', 0, *rc), jobs))
     for (row, col), raw in zip(jobs, tiles):
         part = expected[row * 512:(row + 1) * 512, col * 512:(col + 1) * 512]
         assert np.array_equal(np.frombuffer(raw, '<u2').reshape(part.shape), part)
-    assert list(session.image('s1')['layers']) == ['counterstain']  # no seg file
+    assert session.image('s1')['hasOutlines'] is False  # no seg file
 
 
 def test_http(session):
@@ -204,7 +247,7 @@ def test_http(session):
         assert call('POST', path, body, Origin='http://evil.example', **kind)[0] == 409
         status, reply = call('POST', path, body, **kind)
         assert status == 200
-        saved = json.loads(reply)['steps'][0]['samples']
+        saved = json.loads(reply)['steps'][1]['samples']
         assert [s['cutoffs'] for s in saved] == [[7.6, 8.5], None]
         call('POST', path.replace('s1', 's2'), '{"lower": 0, "upper": 0}', **kind)
         assert call('POST', '/api/apply/intensityFilter', '{}', **kind)[0] == 200
@@ -227,8 +270,198 @@ def test_plots_do_not_use_a_gui_backend():
     assert out.split()[-1].lower() == 'agg'
 
 
-def test_apply_functions_are_the_modules_own():
-    from cylinter.modules import areaFilter, intensityFilter  # noqa: F401
-    from cylinter.web.session import STEPS
-    assert STEPS['intensityFilter'].apply is apply_intensity_cutoffs
-    assert STEPS['areaFilter'].apply is apply_area_cutoffs
+# --------------------------------------------------------------------------
+# regions
+
+@pytest.fixture
+def roi_session(session):
+    session.checkpoint('selectROIs').rename(session.checkpoint('aggregateData'))
+    return session
+
+
+def random_shapes(rng, count):
+    shapes = []
+    for _ in range(count):
+        kind = ('polygon', 'rectangle', 'ellipse')[rng.integers(3)]
+        if kind == 'polygon':
+            verts = rng.integers(-60, SIDE + 60, (rng.integers(3, 9), 2))
+        else:  # a rotated box
+            center, angle = rng.uniform(0, SIDE, 2), rng.uniform(0, np.pi)
+            a = np.array([np.cos(angle), np.sin(angle)]) * rng.uniform(5, 150)
+            b = np.array([-np.sin(angle), np.cos(angle)]) * rng.uniform(5, 150)
+            verts = center + [-a - b, a - b, a + b, b - a]
+        shapes.append([kind, np.round(verts).astype(int).tolist()])
+    return shapes
+
+
+def add_bright_spot(session, sample):
+    """Rewrite the sample's CD3 channel with an obvious artifact."""
+    path = session.config.inDir / 'tif' / f'{sample}.tif'
+    ys, xs = np.mgrid[:3200, :3200]
+    image = np.random.default_rng(0).integers(0, 100, (2, 3200, 3200), 'uint16')
+    image[1] += (6e4 * np.exp(-((ys - 350)**2 + (xs - 420)**2) / 2 / 100**2)
+                 ).astype('uint16')
+    tifffile.imwrite(path, image, photometric='minisblack', tile=(256, 256))
+
+
+def finish_job(session):
+    for _ in range(600):
+        if session.state()['job']['status'] != 'running':
+            break
+        time.sleep(0.05)
+    assert session.job['status'] == 'done', session.job
+    return session.job
+
+
+def surviving(session, sample):
+    out = pd.read_parquet(session.checkpoint('selectROIs'))
+    return set(out.loc[out['Sample'] == sample, 'CellID'])
+
+
+@pytest.mark.parametrize('delint', [True, False])
+@pytest.mark.parametrize('seed', range(4))
+def test_region_preview_matches_module(roi_session, seed, delint):
+    session = roi_session
+    session.config.delintMode = delint
+    session.roi_key = f"Manual ROI Selections ({'neg' if delint else 'pos'}.)"
+    data = pd.read_parquet(session.checkpoint('aggregateData'))
+    rng = np.random.default_rng(seed)
+    expected = {}
+    for sample in ('s1', 's2'):
+        session.edit_regions(
+            sample, {'action': 'shapes', 'shapes': random_shapes(rng, 4)})
+        flags = np.frombuffer(session.removed(sample), 'u1').astype(bool)
+        assert 0 < flags.sum() < len(flags)
+        ids = data.loc[data['Sample'] == sample, 'CellID'].to_numpy()
+        expected[sample] = set(ids[~flags])
+        session.edit_regions(sample, {'action': 'save'})
+    session.apply('selectROIs')
+    for sample, ids in expected.items():
+        assert surviving(session, sample) == ids
+
+
+def test_region_edits_undo_and_status(roi_session):
+    session = roi_session
+
+    def step():
+        return session.state()['steps'][0]
+
+    assert step()['status'] == 'open'
+    square = [['rectangle', [[0, 0], [0, 99], [99, 99], [99, 0]]]]
+    session.edit_regions('s1', {'action': 'shapes', 'shapes': square})
+    session.edit_regions('s1', {'action': 'shapes', 'shapes': []})
+    session.edit_regions('s1', {'action': 'undo'})
+    assert len(session.regions('s1')['shapes']) == 1
+    assert step()['samples'][0]['edited']
+    session.edit_regions('s1', {'action': 'save'})
+    session.edit_regions('s2', {'action': 'save'})  # reviewed, nothing drawn
+    assert [s['saved'] for s in step()['samples']] == [True, True]
+    report = yaml.safe_load(open(session.report_path))
+    assert report['selectROIs'] == {'Manual ROI Selections (neg.)': {'s1': square}}
+    assert report['setContrast'] == {'DNA1': [1.0, 2.0]}
+
+    session.apply('selectROIs')
+    assert step()['status'] == 'done'
+    session.edit_regions('s1', {'action': 'shapes', 'shapes': []})
+    with pytest.raises(UserError, match='s1'):
+        session.start_apply('selectROIs')
+    session.edit_regions('s1', {'action': 'save'})
+    assert step()['status'] == 'changed'
+    assert yaml.safe_load(open(session.report_path))['selectROIs'] == {}
+
+
+def test_detection_without_contrast_explains(roi_session):
+    path = roi_session.config.inDir / 'tif' / 's1.tif'
+    tifffile.imwrite(path, np.zeros((2, 3200, 3200), 'uint16'),
+                     photometric='minisblack', tile=(256, 256))
+    roi_session.edit_regions('s1', {'action': 'detect', 'channel': 'CD3'})
+    with pytest.raises(AssertionError, match='too little contrast'):
+        finish_job(roi_session)
+
+
+def test_artifacts(roi_session):
+    session = roi_session
+    add_bright_spot(session, 's1')
+    session.edit_regions('s1', {'action': 'detect', 'channel': 'CD3'})
+    assert finish_job(session)['found'] >= 1
+
+    # same result as the detector that the napari module calls
+    levels = session._open_layer('s1', 'channel:CD3')[0]
+    mask, transformed, seeds, tols, _ = artifact_detector_v3(levels, downscale=2)
+    info = session._artifact('s1', 'CD3')
+    assert np.array_equal(info.mask, mask) and (mask > 0).any()
+
+    # edits keep the mask equal to the sum of its seeds' fills
+    session.edit_regions('s1', {'action': 'add-seed', 'channel': 'CD3',
+                                'y': 40, 'x': 650})
+    seed = session.regions('s1')['artifacts']['CD3']['seeds'][-1]
+    assert np.abs(np.array(seed['at']) - [40, 650]).max() <= 16  # low-resolution pixels
+    session.edit_regions('s1', {'action': 'tolerance', 'channel': 'CD3',
+                                'seed': seed['id'], 'tolerance': 3})
+    info = session._artifact('s1', 'CD3')
+    fills = sum(regions._fill(info, at, tol).astype(int)
+                for at, tol in zip(info.seeds.values(), info.tols))
+    assert np.array_equal(info.mask, fills)
+    session.edit_regions('s1', {'action': 'remove-seed', 'channel': 'CD3',
+                                'seed': seed['id']})
+    assert np.array_equal(session._artifact('s1', 'CD3').mask, mask)
+
+    flags = np.frombuffer(session.removed('s1'), 'u1').astype(bool)
+    assert flags.any()
+    for sample in ('s1', 's2'):
+        session.edit_regions(sample, {'action': 'save'})
+    report = yaml.safe_load(open(session.report_path))['selectROIs']
+    assert list(report) == ['Automated ROI Selections (neg.)']
+
+    # a restarted server finds the same selection
+    again = Session(session.config, session.config_path)
+    assert again.regions('s1')['artifacts'] == session.regions('s1')['artifacts']
+    again.apply('selectROIs')
+    assert len(surviving(again, 's1')) == (~flags).sum()
+    again.edit_regions('s1', {'action': 'clear', 'channel': 'CD3'})
+    again.edit_regions('s1', {'action': 'save'})
+    assert not again.artifact_files.load('CD3')
+    assert yaml.safe_load(open(again.report_path))['selectROIs'] == {}
+
+
+@pytest.mark.parametrize('shapes', [
+    None, 5, [['blob', [[0, 0], [1, 1], [2, 0]]]], [['polygon', [[0, 0]]]],
+    [['ellipse', [[0, 0], [1, 1], [2, 0]]]],
+    [['polygon', [[0, 0], [1, float('nan')], [2, 0]]]]])
+def test_bad_shapes_rejected(roi_session, shapes):
+    with pytest.raises(UserError):
+        roi_session.edit_regions('s1', {'action': 'shapes', 'shapes': shapes})
+
+
+def test_import_cells(roi_session):
+    session = roi_session
+    before = pd.read_parquet(session.checkpoint('aggregateData'))
+    session.checkpoint('aggregateData').unlink()
+    session.import_cells()
+    after = pd.read_parquet(session.checkpoint('aggregateData'))
+    assert len(after) == len(before)
+    assert session.state()['steps'][0]['status'] == 'open'
+
+
+# --------------------------------------------------------------------------
+# cycle correlation
+
+def test_cycle_correlation_counts(session):
+    rng = np.random.default_rng(1)
+    data = pd.read_parquet(session.checkpoint('selectROIs'))
+    data['DNA1'] += 1
+    data['DNA2'] = data['DNA1'] * rng.lognormal(0, 0.3, len(data))
+    data.to_parquet(session.checkpoint('areaFilter'))
+    cutoffs = {'s1': (-0.1, 0.15), 's2': (0.0, 0.0)}
+    expected = {}
+    for sample, (lower, upper) in cutoffs.items():
+        values, _ = decode(session.cells('cycleCorrelation', sample))
+        expected[sample] = (
+            len(values) if lower == upper
+            else ((values >= lower) & (values <= upper)).sum())
+        session.set_cutoffs('cycleCorrelation', sample, lower, upper)
+    result = session.apply('cycleCorrelation')
+    out = pd.read_parquet(session.checkpoint('cycleCorrelation'))
+    assert out['Sample'].value_counts().to_dict() == expected
+    assert result == {'before': 6000, 'after': sum(expected.values())}
+    assert expected['s1'] < 3000

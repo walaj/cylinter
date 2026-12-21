@@ -14,7 +14,8 @@ from urllib.parse import unquote, urlsplit
 import matplotlib
 
 from ..config import Config
-from .session import STEPS, Session, UserError
+from .regions import UserError
+from .session import STEPS, Session
 
 # Plots are saved from a worker thread, where a GUI backend can crash. This
 # must follow the imports above: pruneOutliers selects Qt when imported.
@@ -28,6 +29,7 @@ STATIC_FILES = {
     'style.css': ('style.css', 'text/css; charset=utf-8'),
     'app.js': ('app.js', 'text/javascript; charset=utf-8'),
     'viewer.js': ('viewer.js', 'text/javascript; charset=utf-8'),
+    'regions.js': ('regions.js', 'text/javascript; charset=utf-8'),
     'histogram.js': ('histogram.js', 'text/javascript; charset=utf-8'),
 }
 LOCAL_HOSTS = {'localhost', '127.0.0.1'}
@@ -48,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # always consume the body: the connection is reused
             length = int(self.headers.get('Content-Length') or 0)
-            if length > 100_000:
+            if length > 20_000_000:
                 self.close_connection = True
                 raise UserError('Request too large.')
             body = self.rfile.read(length)
@@ -86,12 +88,20 @@ class Handler(BaseHTTPRequestHandler):
             _, what, step, sample = parts
             if what == 'cells':
                 return self._send(session.cells(step, sample))
+            if STEPS[step].kind == 'regions':
+                raise UserError('This step has no histogram.')
             if what == 'histogram':
                 return self._json(session.histogram(step, sample))
             if what == 'gmm':
                 return self._json(session.gmm(step, sample))
         if parts[:2] == ['api', 'image'] and len(parts) == 3:
             return self._json(session.image(parts[2]))
+        if parts[:2] == ['api', 'layer'] and len(parts) == 4:
+            return self._json(session.layer(*parts[2:]))
+        if parts[:2] == ['api', 'regions'] and len(parts) == 3:
+            return self._json(session.regions(parts[2]))
+        if parts[:2] == ['api', 'removed'] and len(parts) == 3:
+            return self._send(session.removed(parts[2]))
         if (parts[:2] == ['api', 'tile'] and len(parts) == 7
                 and all(re.fullmatch(r'\d{1,9}', p) for p in parts[4:])):
             sample, layer = parts[2:4]
@@ -107,17 +117,23 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(body or b'{}')
         except ValueError:
             raise UserError('Request is not valid JSON.') from None
-        if len(parts) == 4 and parts[:2] == ['api', 'cutoffs'] and parts[2] in STEPS:
-            if not isinstance(body, dict):
-                raise UserError('Expected lower and upper cutoffs.')
+        if not isinstance(body, dict):
+            raise UserError('Expected a JSON object.')
+        if len(parts) == 4 and parts[:2] == ['api', 'cutoffs'] and self._has_cutoffs(parts[2]):
             self.session.set_cutoffs(
                 parts[2], parts[3], body.get('lower'), body.get('upper')
             )
         elif len(parts) == 3 and parts[:2] == ['api', 'apply'] and parts[2] in STEPS:
             self.session.start_apply(parts[2])
+        elif len(parts) == 3 and parts[:2] == ['api', 'regions']:
+            self.session.edit_regions(parts[2], body)
         else:
             return self._json({'error': 'Not found.'}, 404)
         self._json(self.session.state())
+
+    @staticmethod
+    def _has_cutoffs(step):
+        return step in STEPS and STEPS[step].kind == 'cutoffs'
 
     def _json(self, value, status=200):
         self._send(json.dumps(value).encode(), 'application/json', status)
@@ -152,7 +168,8 @@ def make_server(session, port):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='cylinter-web',
-        description='Run the CyLinter intensity and area filters in a browser.'
+        description='Run the first CyLinter steps, from region selection to '
+                    'cycle correlation, in a browser.'
     )
     parser.add_argument('config', type=pathlib.Path,
                         help='Path to the configuration YAML file')
@@ -166,6 +183,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
     config_path = args.config.resolve()
     session = Session(Config.from_path(config_path), config_path)
+    session.import_cells()
     try:
         server = make_server(session, args.port)
     except OSError as e:

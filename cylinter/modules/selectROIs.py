@@ -503,32 +503,13 @@ def selectROIs(data, self, args):
                                 else:
                                     continue
                             else:
-                                # upscale as uint8 (1 byte/pixel) rather
-                                # than via a float64 intermediate
-                                upscaled_mask = upscale_mask(
-                                    (artifact_info.mask > 0).astype(np.uint8),
-                                    global_state.loaded_ims[
-                                        abx_channel][0].shape
-                                )
-
                                 # save polygon vertices for automated ROI masks
-                                # find contours in the binary mask
-                                contours, _ = cv2.findContours(
-                                    upscaled_mask,
-                                    cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                                )
-                                del upscaled_mask
-
-                                # compute mask vertices for current sample
-                                for contour in contours:
-                                    contour = np.squeeze(contour, axis=1)
-
-                                    # invert x/y coords
-                                    contour = np.flip(contour, axis=-1)  
-                                    channel_mask_verts.append(
-                                        ['polygon', abx_channel, 
-                                         contour.tolist()]
-                                    )
+                                channel_mask_verts.extend(artifact_polygons(
+                                    artifact_info.mask,
+                                    global_state.loaded_ims[
+                                        abx_channel][0].shape,
+                                    abx_channel
+                                ))
 
                     if 'Automated ROI Selections (neg.)' not in qc_report[
                      'selectROIs'].keys():
@@ -888,190 +869,10 @@ def selectROIs(data, self, args):
 
         napari.run()  # blocks until window is closed
 
-        ###################################################################
-
-        idxs_to_drop = {}
-        samples = self.samplesForROISelection
-        for sample in samples:
-
-            # cell centroids (in pixels) as plain integer arrays
-            sample_data = data.loc[
-                data['Sample'] == sample,
-                [self.xCoordinateCol, self.yCoordinateCol, 'CellID']
-            ].astype(int)
-            xs = sample_data[self.xCoordinateCol].to_numpy()
-            ys = sample_data[self.yCoordinateCol].to_numpy()
-
-            # image dimensions are read from the file header; no pixel
-            # data are loaded
-            ih, iw = image_shape(get_filepath(self, check, sample, 'TIF'))
-
-            # create pillow image to convert into boolean mask
-            def shape_layer_to_mask(layer_data):
-                
-                img = Image.new('L', (iw, ih))
-
-                for shape_type, verts in layer_data:
-
-                    # snap any floating point verts to array
-                    selection_verts = np.round(verts).astype(int)  
-
-                    if shape_type == 'ellipse':
-
-                        vertices, triangles = triangulate_ellipse(
-                            selection_verts
-                        )
-
-                        # flip 2-tuple coordinates returned by
-                        # triangulate_ellipse() to draw image mask
-                        vertices = [tuple(reversed(tuple(i)))
-                                    for i in vertices]
-
-                        # update pillow image with polygon
-                        ImageDraw.Draw(img).polygon(
-                            vertices, outline=1, fill=1
-                        )
-
-                    else:
-                        vertices = list(tuple(
-                            zip(selection_verts[:, 1],
-                                selection_verts[:, 0])
-                        ))
-
-                        # update pillow image with polygon
-                        ImageDraw.Draw(img).polygon(
-                            vertices, outline=1, fill=1)
-
-                # convert pillow image into boolean numpy array
-                mask = np.array(img, dtype=bool)
-                
-                return mask
-
-            if sample in extra_layers['ROI']:
-
-                logger.info(f'Generating ROI mask(s) for sample: {sample}')
-
-                # use numpy fancy indexing to get centroids
-                # where boolean mask is True
-                ROI_mask = shape_layer_to_mask(extra_layers['ROI'][sample])
-                sample_data['inter1'] = ROI_mask[ys, xs]
-                del ROI_mask
-            
-            else:
-                logger.info(f'No ROIs selected for sample: {sample}')
-                sample_data['inter1'] = False
-
-            # might want to keep track if auto artifact detect 
-            # used separately in global state
-            if self.artifactDetectionMethod == 'MLP':
-                autoArtifactDetectionUsed = len(
-                    global_state.artifact_proba) > 0
-            elif self.artifactDetectionMethod == 'classical':
-                autoArtifactDetectionUsed = len(global_state.artifacts) > 0
-                
-            if self.autoArtifactDetection:
-                if self.artifactDetectionMethod == 'MLP':
-                    autoArtifactDetectionUsed = len(
-                        global_state.artifact_proba) > 0
-                elif self.artifactDetectionMethod == 'classical':
-                    autoArtifactDetectionUsed = sum(
-                        [len(d) for d in list(extra_layers.values())[1:]]
-                    ) > 0
-
-                if autoArtifactDetectionUsed:
-                    if self.artifactDetectionMethod == 'MLP':
-                        ROI2_mask = shape_layer_to_mask(
-                            extra_layers['ROI2'][sample]
-                        )
-                        inter2 = ~ROI2_mask[ys, xs] & (
-                            global_state.artifact_mask != 1) & \
-                            (global_state.artifact_proba > 
-                             global_state.artifact_detection_threshold)
-                    elif self.artifactDetectionMethod == 'classical':
-                        # Query each channel's low-resolution artifact mask
-                        # at the cell centroids directly. This is equivalent
-                        # to upscaling every mask to full resolution and
-                        # OR-ing them, without allocating any
-                        # full-resolution arrays.
-                        inter2 = False
-                        for abx_channel in abx_channels:
-                            artifact_info = extra_layers[
-                                f'{abx_channel}_mask'].get(sample)
-                            if artifact_info is None:
-                                continue
-                            inter2 = inter2 | sample_mask(
-                                artifact_info.mask > 0, (ih, iw), ys, xs
-                            )
-
-                    sample_data['inter2'] = inter2
-            else:
-                logger.info('Artifact Detection not '
-                            f'enabled for sample: {sample}')
-
-            drop_artifact_ids = (
-                sample_data['inter2'] if self.autoArtifactDetection and 
-                autoArtifactDetectionUsed else False
-            )
-            
-            if self.delintMode is False:
-                sample_data['inter1'] = ~sample_data['inter1']
-
-            # (cells are identified by their unique dataframe index)
-            idxs_to_drop[sample] = sample_data.index[
-                (sample_data['inter1'] | drop_artifact_ids).to_numpy()
-            ]
-       
-        print()
-
-        # drop cells from samples
-        for sample, cell_idxs in idxs_to_drop.items():
-            if len(cell_idxs) > 0:
-                logger.info(f'Dropping cells from sample: {sample}')
-        global_idxs_to_drop = np.concatenate(
-            [np.asarray(v) for v in idxs_to_drop.values()] or [[]]
+        data = apply_roi_selections(
+            data, self, check, markers, abx_channels, extra_layers,
+            global_state, roi_dir
         )
-        if len(global_idxs_to_drop) > 0:
-            data = data[~data.index.isin(global_idxs_to_drop)]
-        print()
-
-        # save plots of selected data points
-        plot_dir = os.path.join(roi_dir, 'plots')
-        if not os.path.exists(plot_dir):
-            os.mkdir(plot_dir)
-
-        for sample in samples:
-
-            logger.info(f'Plotting ROI selections for sample: {sample}')
-
-            file_path = get_filepath(self, check, sample, 'TIF')
-            channel_number = marker_channel_number(
-                self, markers, self.counterstainChannel
-            )
-            dna, min, max, _, _ = single_channel_pyramid(
-                file_path, channel=channel_number
-            )
-
-            fig = matplotlib.figure.Figure()
-            ax = fig.subplots()
-            ih, iw = dna[0].shape
-            ax.imshow(dna[-2], cmap='gray', extent=(0, iw, ih, 0))
-            ax.grid(False)
-            ax.set_axis_off()
-            coords = data[[self.xCoordinateCol, self.yCoordinateCol, 'Area']][
-                data['Sample'] == sample]
-            ax.scatter(
-                coords[self.xCoordinateCol], coords[self.yCoordinateCol], s=0.35,
-                lw=0.0, c='yellow'
-            )
-            ax.set_title(f'Sample {sample}', size=10)
-            fig.tight_layout()
-            fig.savefig(os.path.join(plot_dir, f'{sample}.png'), dpi=400)
-            
-            # Avoiding pyplot and executing the following del and collect()
-            # statements appear to be required to avoid a memory leak somewhere
-            # in matplotlib internals.
-            del fig, ax
-            gc.collect()
     else:
         logger.info(
             'Skipping ROI selection, no samples for ROI '
@@ -1082,4 +883,213 @@ def selectROIs(data, self, args):
 
     print()
     print()
+    return data
+
+
+def artifact_polygons(mask, shape, abx_channel):
+    """Outlines of an artifact mask, as stored in the QC report."""
+
+    # upscale as uint8 (1 byte/pixel) rather than via a float64 intermediate
+    upscaled_mask = upscale_mask((mask > 0).astype(np.uint8), shape)
+    contours, _ = cv2.findContours(
+        upscaled_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    # invert x/y coords
+    return [
+        ['polygon', abx_channel,
+         np.flip(np.squeeze(contour, axis=1), axis=-1).tolist()]
+        for contour in contours
+    ]
+
+
+def apply_roi_selections(data, self, check, markers, abx_channels, extra_layers, global_state, roi_dir):
+    """Drop cells according to manual ROIs and artifact masks, and plot them.
+
+    Shared by the napari module above and the browser interface
+    (cylinter/web), so both produce identical checkpoints.
+    """
+
+    idxs_to_drop = {}
+    samples = self.samplesForROISelection
+    for sample in samples:
+
+        # cell centroids (in pixels) as plain integer arrays
+        sample_data = data.loc[
+            data['Sample'] == sample,
+            [self.xCoordinateCol, self.yCoordinateCol, 'CellID']
+        ].astype(int)
+        xs = sample_data[self.xCoordinateCol].to_numpy()
+        ys = sample_data[self.yCoordinateCol].to_numpy()
+
+        # image dimensions are read from the file header; no pixel
+        # data are loaded
+        ih, iw = image_shape(get_filepath(self, check, sample, 'TIF'))
+
+        # create pillow image to convert into boolean mask
+        def shape_layer_to_mask(layer_data):
+
+            img = Image.new('L', (iw, ih))
+
+            for shape_type, verts in layer_data:
+
+                # snap any floating point verts to array
+                selection_verts = np.round(verts).astype(int)  
+
+                if shape_type == 'ellipse':
+
+                    vertices, triangles = triangulate_ellipse(
+                        selection_verts
+                    )
+
+                    # flip 2-tuple coordinates returned by
+                    # triangulate_ellipse() to draw image mask
+                    vertices = [tuple(reversed(tuple(i)))
+                                for i in vertices]
+
+                    # update pillow image with polygon
+                    ImageDraw.Draw(img).polygon(
+                        vertices, outline=1, fill=1
+                    )
+
+                else:
+                    vertices = list(tuple(
+                        zip(selection_verts[:, 1],
+                            selection_verts[:, 0])
+                    ))
+
+                    # update pillow image with polygon
+                    ImageDraw.Draw(img).polygon(
+                        vertices, outline=1, fill=1)
+
+            # convert pillow image into boolean numpy array
+            mask = np.array(img, dtype=bool)
+
+            return mask
+
+        if sample in extra_layers['ROI']:
+
+            logger.info(f'Generating ROI mask(s) for sample: {sample}')
+
+            # use numpy fancy indexing to get centroids
+            # where boolean mask is True
+            ROI_mask = shape_layer_to_mask(extra_layers['ROI'][sample])
+            sample_data['inter1'] = ROI_mask[ys, xs]
+            del ROI_mask
+
+        else:
+            logger.info(f'No ROIs selected for sample: {sample}')
+            sample_data['inter1'] = False
+
+        # might want to keep track if auto artifact detect 
+        # used separately in global state
+        if self.artifactDetectionMethod == 'MLP':
+            autoArtifactDetectionUsed = len(
+                global_state.artifact_proba) > 0
+        elif self.artifactDetectionMethod == 'classical':
+            autoArtifactDetectionUsed = len(global_state.artifacts) > 0
+
+        if self.autoArtifactDetection:
+            if self.artifactDetectionMethod == 'MLP':
+                autoArtifactDetectionUsed = len(
+                    global_state.artifact_proba) > 0
+            elif self.artifactDetectionMethod == 'classical':
+                autoArtifactDetectionUsed = sum(
+                    [len(d) for d in list(extra_layers.values())[1:]]
+                ) > 0
+
+            if autoArtifactDetectionUsed:
+                if self.artifactDetectionMethod == 'MLP':
+                    ROI2_mask = shape_layer_to_mask(
+                        extra_layers['ROI2'][sample]
+                    )
+                    inter2 = ~ROI2_mask[ys, xs] & (
+                        global_state.artifact_mask != 1) & \
+                        (global_state.artifact_proba > 
+                         global_state.artifact_detection_threshold)
+                elif self.artifactDetectionMethod == 'classical':
+                    # Query each channel's low-resolution artifact mask
+                    # at the cell centroids directly. This is equivalent
+                    # to upscaling every mask to full resolution and
+                    # OR-ing them, without allocating any
+                    # full-resolution arrays.
+                    inter2 = False
+                    for abx_channel in abx_channels:
+                        artifact_info = extra_layers[
+                            f'{abx_channel}_mask'].get(sample)
+                        if artifact_info is None:
+                            continue
+                        inter2 = inter2 | sample_mask(
+                            artifact_info.mask > 0, (ih, iw), ys, xs
+                        )
+
+                sample_data['inter2'] = inter2
+        else:
+            logger.info('Artifact Detection not '
+                        f'enabled for sample: {sample}')
+
+        drop_artifact_ids = (
+            sample_data['inter2'] if self.autoArtifactDetection and 
+            autoArtifactDetectionUsed else False
+        )
+
+        if self.delintMode is False:
+            sample_data['inter1'] = ~sample_data['inter1']
+
+        # (cells are identified by their unique dataframe index)
+        idxs_to_drop[sample] = sample_data.index[
+            (sample_data['inter1'] | drop_artifact_ids).to_numpy()
+        ]
+
+    print()
+
+    # drop cells from samples
+    for sample, cell_idxs in idxs_to_drop.items():
+        if len(cell_idxs) > 0:
+            logger.info(f'Dropping cells from sample: {sample}')
+    global_idxs_to_drop = np.concatenate(
+        [np.asarray(v) for v in idxs_to_drop.values()] or [[]]
+    )
+    if len(global_idxs_to_drop) > 0:
+        data = data[~data.index.isin(global_idxs_to_drop)]
+    print()
+
+    # save plots of selected data points
+    plot_dir = os.path.join(roi_dir, 'plots')
+    if not os.path.exists(plot_dir):
+        os.mkdir(plot_dir)
+
+    for sample in samples:
+
+        logger.info(f'Plotting ROI selections for sample: {sample}')
+
+        file_path = get_filepath(self, check, sample, 'TIF')
+        channel_number = marker_channel_number(
+            self, markers, self.counterstainChannel
+        )
+        dna, min, max, _, _ = single_channel_pyramid(
+            file_path, channel=channel_number
+        )
+
+        fig = matplotlib.figure.Figure()
+        ax = fig.subplots()
+        ih, iw = dna[0].shape
+        ax.imshow(dna[-2], cmap='gray', extent=(0, iw, ih, 0))
+        ax.grid(False)
+        ax.set_axis_off()
+        coords = data[[self.xCoordinateCol, self.yCoordinateCol, 'Area']][
+            data['Sample'] == sample]
+        ax.scatter(
+            coords[self.xCoordinateCol], coords[self.yCoordinateCol], s=0.35,
+            lw=0.0, c='yellow'
+        )
+        ax.set_title(f'Sample {sample}', size=10)
+        fig.tight_layout()
+        fig.savefig(os.path.join(plot_dir, f'{sample}.png'), dpi=400)
+
+        # Avoiding pyplot and executing the following del and collect()
+        # statements appear to be required to avoid a memory leak somewhere
+        # in matplotlib internals.
+        del fig, ax
+        gc.collect()
+
     return data

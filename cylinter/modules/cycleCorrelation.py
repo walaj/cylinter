@@ -402,6 +402,56 @@ def callback(self, viewer, sample, samples_to_run, data, ratios_melt, initial_ca
         )
 
 
+def find_dna_cycles(columns, counterstain_channel):
+    """Return (ordered DNA columns, DNA column of the last imaging cycle)."""
+
+    dna_moniker = str(re.search(r'[^\W\d]+', counterstain_channel).group())
+    dna_cycles = natsorted([i for i in columns if dna_moniker in i])
+    last_ratio = natsorted(
+        [f'{counterstain_channel}/{i}' for i in dna_cycles])[-1]
+    return dna_cycles, last_ratio.split('/')[1]
+
+
+def compute_cycle_ratio(data, counterstain_channel, last_dna_cycle):
+
+    return np.log10(
+        (data[counterstain_channel] + 0.001) / (data[last_dna_cycle] + 0.001)
+    )
+
+
+def melt_last_ratio(data, self):
+
+    # Compute the log10 DNA ratio for the LAST imaging cycle only. This is
+    # the only ratio the module uses (for gating and plotting), so computing
+    # and melting the ratios of every cycle for every cell would just
+    # multiply memory use by the number of cycles.
+    dna_cycles, last_dna_cycle = find_dna_cycles(
+        data.columns, self.counterstainChannel
+    )
+    last_ratio = f'{self.counterstainChannel}/{last_dna_cycle}'
+
+    ratios_melt = pd.DataFrame({
+        'sample': data['Sample'],
+        'index': data.index,
+        'cycle': last_ratio,
+        'log10(ratio)': compute_cycle_ratio(
+            data, self.counterstainChannel, last_dna_cycle
+        ),
+    }).reset_index(drop=True)
+
+    # sort naturally on sample, then on index
+    ratios_melt['sample'] = pd.Categorical(
+        ratios_melt['sample'], ordered=True, 
+        categories=natsorted(ratios_melt['sample'].unique())
+    )
+    ratios_melt = ratios_melt.sort_values(['sample', 'index'])
+
+    # convert sample column back to strings
+    ratios_melt['sample'] = ratios_melt['sample'].astype('str')
+
+    return dna_cycles, ratios_melt
+
+
 # main
 def cycleCorrelation(data, self, args):
 
@@ -449,44 +499,7 @@ def cycleCorrelation(data, self, args):
         sys.exit()
     
     ##########################################################
-    # get basename of DNA channels so they will not be read by 
-    # Napari as immunomarker channels  
-    dna_moniker = str(re.search(r'[^\W\d]+', self.counterstainChannel).group())  
-    
-    # get ordered list of DNA cycles
-    dna_cycles = natsorted(
-        data.columns[data.columns.str.contains(dna_moniker)]
-    )
-
-    # Compute the log10 DNA ratio for the LAST imaging cycle only. This is
-    # the only ratio the module uses (for gating and plotting), so computing
-    # and melting the ratios of every cycle for every cell would just
-    # multiply memory use by the number of cycles.
-    ratio_names = {
-        i: f'{self.counterstainChannel}/{i}' for i in dna_cycles
-    }
-    last_ratio = natsorted(ratio_names.values())[-1]
-    last_dna_cycle = last_ratio.split('/')[1]
-
-    ratios_melt = pd.DataFrame({
-        'sample': data['Sample'],
-        'index': data.index,
-        'cycle': last_ratio,
-        'log10(ratio)': np.log10(
-            (data[self.counterstainChannel] + 0.001) /
-            (data[last_dna_cycle] + 0.001)
-        ),
-    }).reset_index(drop=True)
-
-    # sort naturally on sample, then on index
-    ratios_melt['sample'] = pd.Categorical(
-        ratios_melt['sample'], ordered=True, 
-        categories=natsorted(ratios_melt['sample'].unique())
-    )
-    ratios_melt = ratios_melt.sort_values(['sample', 'index'])
-
-    # convert sample column back to strings
-    ratios_melt['sample'] = ratios_melt['sample'].astype('str')
+    dna_cycles, ratios_melt = melt_last_ratio(data, self)
 
     ##########################################################
     
@@ -559,7 +572,19 @@ def cycleCorrelation(data, self, args):
     
     print()
 
-    ###########################################################################
+    return apply_cycle_cutoffs(
+        data, self, qc_report, markers, samples, cycles_dir, dna_cycles,
+        ratios_melt
+    )
+
+
+def apply_cycle_cutoffs(data, self, qc_report, markers, samples, cycles_dir, dna_cycles, ratios_melt):
+    """Drop cells outside the cutoffs stored in qc_report['cycleCorrelation'].
+
+    Shared by the napari module above and the browser interface
+    (cylinter/web), so both produce identical checkpoints.
+    """
+
     # save histogram plots with selected data highlighted
 
     plot_dir = os.path.join(cycles_dir, 'plots')

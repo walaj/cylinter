@@ -30,15 +30,14 @@
     <label class="slide">Point opacity
       <input type="range" id="point-opacity" min="0.05" max="1" step="0.05"></label>
     <hr>
-    <label class="check"><input type="checkbox" id="show-counterstain"> <span id="counterstain-name">Counterstain</span></label>
-    <label class="slide">Black level <input type="range" id="black" step="any"></label>
-    <label class="slide">White level <input type="range" id="white" step="any"></label>
+    <div id="images"></div>
     <label class="check" id="outlines-row"><input type="checkbox" id="show-outlines"> Cell outlines</label>
   </section>
 </aside>
 
 <main>
   <canvas id="view" aria-label="Tissue image with cells. Drag to pan, scroll to zoom."></canvas>
+  <canvas id="overlay" aria-hidden="true"></canvas>
   <div id="view-tools">
     <button id="zoom-in" aria-label="Zoom in">+</button>
     <button id="zoom-out" aria-label="Zoom out">&minus;</button>
@@ -48,7 +47,39 @@
 </main>
 
 <footer>
-  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas></div>
+  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas><button id="plot-range" hidden></button></div>
+  <div id="regions" hidden>
+    <section>
+      <h2 id="regions-title">Regions to remove</h2>
+      <div id="tools" role="group" aria-label="Drawing tools">
+        <button data-tool="move">Select</button>
+        <button data-tool="polygon">Polygon</button>
+        <button data-tool="lasso">Lasso</button>
+        <button data-tool="rectangle">Rectangle</button>
+        <button data-tool="ellipse">Ellipse</button>
+        <button id="delete">Delete</button>
+      </div>
+      <p id="hint"></p>
+    </section>
+    <section id="artifacts">
+      <h2>Bright artifacts</h2>
+      <div class="line">
+        <label>Marker <select id="artifact-channel"></select></label>
+        <button id="detect">Find artifacts</button>
+        <button id="clear">Clear</button>
+      </div>
+      <div class="line">
+        <label class="check"><input type="checkbox" id="auto" checked> Automatic sensitivity</label>
+        <input type="range" id="sensitivity" min="0" max="255" aria-label="Sensitivity">
+        <output id="sensitivity-value"></output>
+      </div>
+      <div class="line" id="seed-row">
+        <button data-tool="seed">Add seed</button>
+        <label>Spread <input type="range" id="tolerance" min="0"></label>
+        <output id="tolerance-value"></output>
+      </div>
+    </section>
+  </div>
   <form id="cutoffs">
     <p id="counts"></p>
     <label class="lower">Lower cutoff <input id="lower" type="number" step="any"></label>

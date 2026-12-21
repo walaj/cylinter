@@ -12,41 +12,51 @@ import math
 import os
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet
 import yaml
 from matplotlib.figure import Figure
 from natsort import natsorted
 
+from ..modules.aggregateData import aggregateData
 from ..modules.areaFilter import apply_area_cutoffs, areaFilter
+from ..modules.cycleCorrelation import (
+    apply_cycle_cutoffs, compute_cycle_ratio, cycleCorrelation,
+    find_dna_cycles, melt_last_ratio
+)
 from ..modules.intensityFilter import apply_intensity_cutoffs, intensityFilter
+from ..modules.selectROIs import (
+    GlobalState, apply_roi_selections, artifact_polygons, selectROIs
+)
 from ..pipeline import save_checkpoint
 from ..utils import (
-    compute_gmm, get_filepath, input_check, marker_channel_number, open_tiff,
-    read_markers, single_channel_pyramid, sort_qc_report
+    TIFF_LOCK,
+    compute_gmm, get_filepath, image_shape, input_check,
+    marker_channel_number, open_tiff, read_markers, reorganize_dfcolumns,
+    single_channel_pyramid, sort_qc_report
 )
+from . import regions
+from .regions import ArtifactFiles, Draft, Selection, UserError
 
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 512
-
-
-class UserError(Exception):
-    """A problem the user can act on; the message is shown in the browser."""
+NEXT_MODULE = 'logTransform'  # where the regular pipeline takes over
+AUTOMATED = 'Automated ROI Selections (neg.)'
 
 
 @dataclass(frozen=True)
 class Step:
     module: Callable
-    apply: Callable
     label: str
-    axis_label: str
     input_module: str
-    plot_folder: str
-    bins_setting: str
+    kind: str = 'cutoffs'  # or 'regions'
+    axis_label: str = ''
+    bins_setting: str = ''
 
     @property
     def name(self):
@@ -54,12 +64,42 @@ class Step:
 
 
 STEPS = OrderedDict((step.name, step) for step in (
-    Step(intensityFilter, apply_intensity_cutoffs, 'Intensity filter',
-         'log mean counterstain intensity', 'selectROIs', 'intensity',
-         'numBinsIntensity'),
-    Step(areaFilter, apply_area_cutoffs, 'Area filter',
-         'log segmentation area', 'intensityFilter', 'area', 'numBinsArea'),
+    Step(selectROIs, 'Regions', 'aggregateData', kind='regions'),
+    Step(intensityFilter, 'Intensity filter', 'selectROIs',
+         axis_label='log mean counterstain intensity',
+         bins_setting='numBinsIntensity'),
+    Step(areaFilter, 'Area filter', 'intensityFilter',
+         axis_label='log segmentation area', bins_setting='numBinsArea'),
+    Step(cycleCorrelation, 'Cycle correlation', 'areaFilter',
+         bins_setting='numBinsCorrelation'),
 ))
+
+
+@dataclass(frozen=True)
+class Cells:
+    x: np.ndarray
+    y: np.ndarray
+    raw: pd.Series = None  # the column (or ratio) that a filter is based on
+
+
+def gaussian(x, y):
+    """Recover a bell curve from its samples, so it can be drawn at any zoom.
+
+    compute_gmm() samples each component at 100 points of the full data
+    range, which is too coarse once the browser zooms in.
+    """
+    i = int(np.clip(np.argmax(y), 1, len(y) - 2))
+    if not (np.asarray(y[i - 1:i + 2]) > 0).all():
+        return None
+    left, middle, right = np.log(y[i - 1:i + 2])  # a parabola
+    step = x[i + 1] - x[i]
+    curvature = (left - 2 * middle + right) / step**2
+    if not curvature < 0:
+        return None
+    slope = (right - left) / (2 * step)
+    return {'mean': float(x[i] - slope / curvature),
+            'sd': float(np.sqrt(-1 / curvature)),
+            'peak': float(np.exp(middle - slope**2 / (2 * curvature)))}
 
 
 def once_per_key(maxsize):
@@ -94,15 +134,30 @@ class Session:
         self.config_path = str(config_path)
         self.report_path = os.path.join(config.outDir, 'cylinter_report.yml')
         self.record_path = os.path.join(config.outDir, 'web_state.json')
+        self.roi_dir = os.path.join(config.outDir, 'ROIs')
+        self.artifact_files = ArtifactFiles(
+            os.path.join(self.roi_dir, 'masks', 'classical'))
+        self.drafts = {}  # sample: Draft
         self.lock = threading.RLock()  # guards the report, record and job
         self.job = None
 
         self.layout, markers_path = input_check(config)
-        self.markers, _ = read_markers(
+        self.markers, self.abx_channels = read_markers(
             markers_filepath=markers_path,
             counterstain_channel=config.counterstainChannel,
             markers_to_exclude=config.markersToExclude, data=None
         )
+        self.roi_key = ('Manual ROI Selections (neg.)' if config.delintMode
+                        else 'Manual ROI Selections (pos.)')
+
+    def import_cells(self):
+        """Run aggregateData (not interactive) if nothing has been run yet."""
+        if self._mtime('aggregateData') or self._mtime('selectROIs'):
+            return
+        logger.info('Importing cell data')
+        os.makedirs(self.config.outDir, exist_ok=True)
+        save_checkpoint(aggregateData(None, self.config, self.config),
+                        self.config, aggregateData)
 
     # ---------------------------------------------------------------- files
 
@@ -141,24 +196,43 @@ class Session:
 
     # ---------------------------------------------------------------- cells
 
-    @once_per_key(maxsize=2)
+    @once_per_key(maxsize=4)
     def _cells(self, step_name, mtime):
         """The step's input cells: only the columns shown in the browser."""
         step = STEPS[step_name]
-        column = self._column(step)
+        path = self.checkpoint(step.input_module)
         x, y = self.config.xCoordinateCol, self.config.yCoordinateCol
+        columns = self._raw_columns(step, path)
         df = pd.read_parquet(
-            self.checkpoint(step.input_module), columns=['Sample', x, y, column]
-        )
+            path, columns=list(dict.fromkeys(['Sample', x, y, *columns])))
+        if len(columns) == 2:
+            df['ratio'] = compute_cycle_ratio(df, *columns)
+            columns = ['ratio']
         return {
-            str(sample): (group[x].to_numpy(), group[y].to_numpy(), group[column])
+            str(sample): Cells(
+                group[x].to_numpy(), group[y].to_numpy(),
+                group[columns[0]] if columns else None
+            )
             for sample, group in df.groupby('Sample', sort=False, observed=True)
         }
 
-    def _column(self, step):
+    def _raw_columns(self, step, path):
+        counterstain = self.config.counterstainChannel
+        if step.kind == 'regions':
+            return []
+        if step.name == 'areaFilter':
+            return ['Area']
         if step.name == 'intensityFilter':
-            return self.config.counterstainChannel
-        return 'Area'
+            return [counterstain]
+        names = pyarrow.parquet.read_schema(path).names
+        return [counterstain, find_dna_cycles(names, counterstain)[1]]
+
+    def _filter_values(self, step_name, cells):
+        """Exactly the numbers that the step compares with its cutoffs."""
+        if step_name == 'cycleCorrelation':
+            return cells.raw
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return np.log(cells.raw)
 
     def _step_cells(self, step_name):
         step = STEPS[step_name]
@@ -177,18 +251,23 @@ class Session:
         return cells[sample], mtime
 
     def cells(self, step_name, sample):
-        """Bytes: n float64 log values (ascending), then n float32 (x, y).
+        """Bytes: n float64 values, then n float32 (x, y).
 
-        Values are exactly those the filter compares with the cutoffs.
-        Sorting them makes the kept cells one contiguous run, so the browser
-        can count and draw them exactly, for any cutoff, without the server.
+        For filters the values are those compared with the cutoffs, in
+        ascending order. Sorting makes the kept cells one contiguous run, so
+        the browser can count and draw them exactly, for any cutoff, without
+        the server. For regions they are unused.
         """
-        (x, y, values), _ = self._sample_cells(step_name, sample)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            values = np.log(values.to_numpy(dtype='float64'))
-        order = np.argsort(values, kind='stable')  # NaN last
-        xy = np.column_stack([x[order], y[order]]).astype('<f4')
-        return values[order].astype('<f8').tobytes() + xy.tobytes()
+        cells, _ = self._sample_cells(step_name, sample)
+        x, y = cells.x, cells.y
+        if cells.raw is None:
+            values = np.zeros(len(x))
+        else:
+            values = self._filter_values(step_name, cells).to_numpy('float64')
+            order = np.argsort(values, kind='stable')  # NaN last
+            x, y, values = x[order], y[order], values[order]
+        xy = np.column_stack([x, y]).astype('<f4')
+        return values.astype('<f8').tobytes() + xy.tobytes()
 
     def histogram(self, step_name, sample):
         values = self._histogram_values(step_name, sample)
@@ -199,10 +278,12 @@ class Session:
         return getattr(self.config, STEPS[step_name].bins_setting)
 
     def _histogram_values(self, step_name, sample):
+        cells, _ = self._sample_cells(step_name, sample)
+        if step_name == 'cycleCorrelation':
+            return cells.raw
         # the napari modules add 0.001 before the log for the histogram and
         # GMM (but not when filtering)
-        (_, _, values), _ = self._sample_cells(step_name, sample)
-        return np.log(values + 0.001)
+        return np.log(cells.raw + 0.001)
 
     def gmm(self, step_name, sample):
         _, mtime = self._sample_cells(step_name, sample)
@@ -213,6 +294,8 @@ class Session:
         """Suggested cutoffs and mixture curves, from the shared GMM code."""
         values = self._histogram_values(step_name, sample)
         edges = np.histogram_bin_edges(values, bins=self._bins(step_name))
+        if len(values) < 2:  # too few for a model; equal cutoffs keep all
+            return {'cutoffs': [float(edges.min())] * 2, 'curves': []}
         ax = Figure().subplots()
         lower, upper = compute_gmm(
             data=values.values.reshape(-1, 1),
@@ -220,27 +303,29 @@ class Session:
         )
         return {
             'cutoffs': [float(lower), float(upper)],
-            'curves': [
-                {'x': line.get_xdata().tolist(), 'y': line.get_ydata().tolist()}
-                for line in ax.get_lines()
-            ],
+            'curves': [c for line in ax.get_lines()
+                       if (c := gaussian(*line.get_data()))],
         }
 
     # --------------------------------------------------------------- images
 
     def _layer_source(self, sample, layer):
+        """(path, channel) for 'channel:<marker>' or 'outlines'."""
         if sample not in self.config.sampleNames.values():
             raise UserError(f'Sample {sample} is not in the configuration file.')
-        if layer == 'counterstain':
-            channel = marker_channel_number(
-                self.config, self.markers, self.config.counterstainChannel
-            )
+        kind, _, marker = layer.partition(':')
+        if kind == 'channel' and marker in set(self.markers['marker_name']):
+            channel = marker_channel_number(self.config, self.markers, marker)
             return get_filepath(self.config, self.layout, sample, 'TIF'), channel
         if layer == 'outlines':
             return get_filepath(self.config, self.layout, sample, 'SEG'), 0
         raise UserError(f'Unknown image layer {layer}.')
 
-    @once_per_key(maxsize=8)
+    def _image_shape(self, sample):
+        return image_shape(self._layer_source(
+            sample, f'channel:{self.config.counterstainChannel}')[0])
+
+    @once_per_key(maxsize=24)
     def _pyramid(self, path, channel, mtime):
         """(levels, offset, factor, auto contrast) with pixels as uint16."""
         levels, vmin, vmax, _, _ = single_channel_pyramid(path, channel=channel)
@@ -250,7 +335,8 @@ class Session:
         else:  # stretch other types over the uint16 range, for display only
             offset = float(vmin)
             factor = 65535.0 / (float(vmax) - offset)
-        thumb = self._to_uint16(np.asarray(levels[-1]), offset, factor)
+        with TIFF_LOCK:
+            thumb = self._to_uint16(np.asarray(levels[-1]), offset, factor)
         low, high = np.percentile(thumb, [1, 99.8])
         return levels, offset, factor, [float(low), float(max(high, low + 1))]
 
@@ -262,115 +348,225 @@ class Session:
         return np.clip(np.nan_to_num(scaled), 0, 65535).astype('<u2')
 
     def _open_layer(self, sample, layer):
+        if layer.startswith('artifact:'):
+            info = self._artifact(sample, layer.partition(':')[2])
+            mask = (info.mask > 0).astype('uint8')
+            return [mask, mask[::4, ::4]], 0.0, 1.0, [0.0, 1.0]
         path, channel = self._layer_source(sample, layer)
         if path is None:
-            return None
+            raise UserError(f'Sample {sample} has no {layer} image.')
         return self._pyramid(str(path), channel, os.path.getmtime(path))
 
     def image(self, sample):
-        layers = {}
-        for layer in ('counterstain', 'outlines'):
-            opened = self._open_layer(sample, layer)
-            if opened is not None:
-                levels, _, _, contrast = opened
-                layers[layer] = {
-                    'levels': [list(level.shape) for level in levels],
-                    'contrast': contrast,
-                }
-        _, scale, units = open_tiff(self._layer_source(sample, 'counterstain')[0])
+        counterstain = f'channel:{self.config.counterstainChannel}'
+        path, _ = self._layer_source(sample, counterstain)
+        _, scale, units = open_tiff(path)
         return {
-            'layers': layers, 'tileSize': TILE_SIZE,
+            'size': list(image_shape(path)), 'tileSize': TILE_SIZE,
             'pixelSize': scale[1] if scale else None,
             'unit': units[1] if units else None,
+            'hasOutlines': self._layer_source(sample, 'outlines')[0] is not None,
         }
 
+    def layer(self, sample, layer):
+        levels, offset, factor, contrast = self._open_layer(sample, layer)
+        kind, _, marker = layer.partition(':')
+        if kind == 'channel':  # contrast chosen in setContrast, if any
+            try:
+                low, high = self._read_report()['setContrast'][marker]
+                low, high = ((float(v) - offset) * factor for v in (low, high))
+                if low < high:
+                    contrast = [low, high]
+            except (KeyError, TypeError, ValueError):
+                pass
+        return {'levels': [list(level.shape) for level in levels],
+                'contrast': contrast}
+
     def tile(self, sample, layer, level, row, col):
-        opened = self._open_layer(sample, layer)
-        if opened is None:
-            raise UserError(f'Sample {sample} has no {layer} image.')
-        levels, offset, factor, _ = opened
+        levels, offset, factor, _ = self._open_layer(sample, layer)
         if not 0 <= level < len(levels):
             raise UserError('Image level out of range.')
         height, width = levels[level].shape
         y, x = row * TILE_SIZE, col * TILE_SIZE
         if not (0 <= y < height and 0 <= x < width):
             raise UserError('Image tile out of range.')
-        array = np.asarray(levels[level][y:y + TILE_SIZE, x:x + TILE_SIZE])
+        with TIFF_LOCK:
+            array = np.asarray(levels[level][y:y + TILE_SIZE, x:x + TILE_SIZE])
         return self._to_uint16(array, offset, factor).tobytes()
 
-    # -------------------------------------------------------------- cutoffs
+    # -------------------------------------------------------------- choices
+    #
+    # A step's "choices" are {sample: cutoffs, selection or None}, in a form
+    # that survives a round trip through JSON.
 
-    def _cutoffs(self, step_name, samples, report=None):
-        """{sample: [lower, upper] or None} from the QC report."""
-        saved = (report or self._read_report()).get(step_name) or {}
-        cutoffs = {}
+    def _choices(self, step_name, samples, report=None):
+        report = report or self._read_report()
+        if STEPS[step_name].kind == 'regions':
+            return {s: self._saved_selection(s, report).fingerprint()
+                    for s in samples}
+        saved = report.get(step_name) or {}
+        choices = {}
         for sample in samples:
             try:
                 lower, upper = saved[sample]
-                cutoffs[sample] = [float(lower), float(upper)]
+                choices[sample] = [float(lower), float(upper)]
             except (KeyError, TypeError, ValueError):
-                cutoffs[sample] = None
-        return cutoffs
+                choices[sample] = None
+        return choices
 
-    def _status(self, step_name, cutoffs):
+    def _samples(self, step_name):
+        cells, _ = self._step_cells(step_name)
+        if STEPS[step_name].kind == 'regions':
+            return [str(s) for s in self.config.samplesForROISelection]
+        return natsorted(cells)
+
+    def _is_reviewed(self, step_name, samples, choices):
+        """{sample: whether its choices have been saved}"""
+        if STEPS[step_name].kind == 'cutoffs':
+            return {s: choices[s] is not None for s in samples}
+        # "no regions needed" leaves no trace in the QC report, so reviewed
+        # samples are recorded; a checkpoint made by napari covers them all
+        record = self._read_record()
+        if step_name not in record and self._mtime(step_name):
+            return dict.fromkeys(samples, True)
+        reviewed = record.get('reviewed', {}).get(step_name, [])
+        return {
+            s: s in reviewed or bool(choices[s]['shapes'] or
+                                     choices[s]['artifacts'])
+            for s in samples
+        }
+
+    def _status(self, step_name, choices, reviewed):
         """'open', 'done', or 'changed' (output no longer matches)."""
-        if None in cutoffs.values():
+        if not all(reviewed.values()):
             return 'open'  # even if an unfiltered checkpoint exists
-        return self._output_status(step_name, cutoffs)
+        return self._output_status(step_name, choices)
 
-    def _output_status(self, step_name, cutoffs):
+    def _output_status(self, step_name, choices):
         output = self._mtime(step_name)
         if output is None:
             return 'open'
         source = self._mtime(STEPS[step_name].input_module)
         record = self._read_record().get(step_name)
         if record and record['output'] == output:
-            same = (record['input'] == source and record['cutoffs'] == cutoffs)
+            made_with = record.get('choices', record.get('cutoffs'))
+            same = record['input'] == source and made_with == choices
             return 'done' if same else 'changed'
         # written by the napari pipeline, which keeps no record
         return 'done' if output >= source else 'changed'
 
-    def _save_record(self, step_name, source, cutoffs):
+    def _remember_output(self, step_name, choices):
+        """Before the first edit, record what an existing napari-made
+        checkpoint was made with, so that it is flagged once that differs."""
+        record = self._read_record().get(step_name)
+        if (self._output_status(step_name, choices) == 'done' and
+                not (record and record['output'] == self._mtime(step_name))):
+            self._save_record(
+                step_name, self._mtime(STEPS[step_name].input_module), choices
+            )
+
+    def _save_record(self, step_name, source, choices):
         record = self._read_record()
         record[step_name] = {
             'input': source, 'output': self._mtime(step_name),
-            'cutoffs': cutoffs,
+            'choices': choices,
         }
+        self._write_record(record)
+        if STEPS[step_name].kind == 'regions':
+            self._mark_reviewed(step_name, choices)
+
+    def _mark_reviewed(self, step_name, samples):
+        record = self._read_record()
+        reviewed = record.setdefault('reviewed', {})
+        reviewed[step_name] = sorted({*reviewed.get(step_name, []), *samples})
+        self._write_record(record)
+
+    def _write_record(self, record):
         self._replace_file(self.record_path, json.dumps(record, indent=1))
+
+    def _write_report(self, report, step_name):
+        report = sort_qc_report(report, module=step_name, order=None)
+        self._replace_file(self.report_path, yaml.dump(
+            report, sort_keys=False, allow_unicode=False
+        ))
+
+    def _blocker(self, step):
+        """Why a step cannot be used, regardless of the steps before it."""
+        if self._mtime(step.input_module) is None:
+            return f'The {step.input_module} checkpoint is missing.'
+        if step.kind == 'regions':
+            config = self.config
+            if (config.autoArtifactDetection and
+                    config.artifactDetectionMethod != 'classical'):
+                return ('Artifact detection with the '
+                        f'{config.artifactDetectionMethod} method is only '
+                        'available in napari.')
+            absent = [s for s in self._samples(step.name)
+                      if s not in self._step_cells(step.name)[0]]
+            if absent:
+                return ('samplesForROISelection lists samples without '
+                        'cells: ' + ', '.join(absent))
+        return None
+
+    def _step_layers(self, step):
+        """Image layers to show at first, with RGB colors."""
+        counterstain = self.config.counterstainChannel
+        if step.name != 'cycleCorrelation':
+            return [{'marker': counterstain, 'color': [1, 1, 1]}]
+        # napari's colors: cells present in both cycles look white
+        names = pyarrow.parquet.read_schema(
+            self.checkpoint(step.input_module)).names
+        last = find_dna_cycles(names, counterstain)[1]
+        layers = [{'marker': counterstain, 'color': [0, 1, 0]}]
+        if last != counterstain:
+            layers.append({'marker': last, 'color': [1, 0, 1]})
+        return layers
 
     def state(self):
         with self.lock:
             steps, blocked = [], None
             for step in STEPS.values():
                 info = {
-                    'name': step.name, 'label': step.label,
-                    'axis': step.axis_label, 'samples': [],
+                    'name': step.name, 'label': step.label, 'kind': step.kind,
+                    'axis': step.axis_label, 'samples': [], 'layers': [],
                     'status': 'locked', 'reason': blocked,
                 }
-                if blocked is None and self._mtime(step.input_module) is None:
-                    blocked = info['reason'] = (
-                        f'Run {step.input_module} in CyLinter first.'
-                    )
-                if blocked is None:
-                    cells, _ = self._step_cells(step.name)
-                    samples = natsorted(cells)
-                    cutoffs = self._cutoffs(step.name, samples)
-                    info['status'] = self._status(step.name, cutoffs)
-                    info['samples'] = [
-                        {'name': s, 'cells': len(cells[s][0]),
-                         'cutoffs': cutoffs[s]} for s in samples
-                    ]
-                    if info['status'] != 'done':
-                        blocked = f'Apply the {step.label.lower()} first.'
                 steps.append(info)
+                if blocked is not None:
+                    continue
+                info['reason'] = self._blocker(step)
+                if info['reason']:
+                    # an output made elsewhere lets the next steps go ahead
+                    if self._mtime(step.name) is None:
+                        blocked = info['reason']
+                    continue
+                cells, _ = self._step_cells(step.name)
+                samples = self._samples(step.name)
+                choices = self._choices(step.name, samples)
+                reviewed = self._is_reviewed(step.name, samples, choices)
+                info['status'] = self._status(step.name, choices, reviewed)
+                info['layers'] = self._step_layers(step)
+                if step.name == 'cycleCorrelation':
+                    names = [layer['marker'] for layer in info['layers']]
+                    info['axis'] = f'log10 ({names[0]} / {names[-1]})'
+                info['samples'] = [{
+                    'name': s, 'cells': len(cells[s].x), 'saved': reviewed[s],
+                    'cutoffs': choices[s] if step.kind == 'cutoffs' else None,
+                    'edited': (step.kind == 'regions' and s in self.drafts
+                               and self.drafts[s].edited),
+                } for s in samples]
+                if info['status'] != 'done':
+                    blocked = f'Apply {step.label.lower()} first.'
             return {
                 'steps': steps, 'job': self.job, 'config': self.config_path,
-                'counterstain': self.config.counterstainChannel,
+                'nextModule': NEXT_MODULE, 'markers': self.abx_channels,
+                'removeInside': self.config.delintMode,
+                'detectArtifacts': self.config.autoArtifactDetection,
             }
 
     def _check_idle(self):
         if self.job and self.job['status'] == 'running':
-            raise UserError('A filter is being applied. Wait for it to finish.')
+            raise UserError('CyLinter is busy. Wait for it to finish.')
 
     def set_cutoffs(self, step_name, sample, lower, upper):
         try:
@@ -385,28 +581,175 @@ class Session:
         with self.lock:
             self._check_idle()
             self._sample_cells(step_name, sample)
-            samples = natsorted(self._step_cells(step_name)[0])
             report = self._read_report()
-            old = self._cutoffs(step_name, samples, report)
-
-            # remember what an existing napari-made checkpoint was made with,
-            # so that it is flagged once these cutoffs differ
-            record = self._read_record().get(step_name)
-            if (self._output_status(step_name, old) == 'done' and
-                    not (record and record['output'] == self._mtime(step_name))):
-                self._save_record(
-                    step_name, self._mtime(STEPS[step_name].input_module), old
-                )
-
+            self._remember_output(step_name, self._choices(
+                step_name, self._samples(step_name), report))
             if report.get(step_name) is None:
                 report[step_name] = {}
             report[step_name][sample] = [lower, upper]
-            report = sort_qc_report(report, module=step_name, order=None)
-            self._replace_file(self.report_path, yaml.dump(
-                report, sort_keys=False, allow_unicode=False
-            ))
+            self._write_report(report, step_name)
 
-    # ---------------------------------------------------------------- apply
+    # -------------------------------------------------------------- regions
+
+    def _saved_selection(self, sample, report=None):
+        report = report or self._read_report()
+        shapes = (report.get('selectROIs') or {}).get(self.roi_key) or {}
+        artifacts = {}
+        if self.config.autoArtifactDetection:
+            for channel in self.abx_channels:
+                info = self.artifact_files.load(channel).get(sample)
+                if info is not None:
+                    artifacts[channel] = info
+        return Selection(regions.parse_shapes(shapes.get(sample) or ()), artifacts)
+
+    def _draft(self, sample):
+        if sample not in self._samples('selectROIs'):
+            raise UserError(f'Sample {sample} is not in samplesForROISelection.')
+        if sample not in self.drafts:
+            self.drafts[sample] = Draft(self._saved_selection(sample))
+        draft = self.drafts[sample]
+        if not draft.edited and not draft.history:
+            draft.saved = draft.current = self._saved_selection(sample)
+        return draft
+
+    def _artifact(self, sample, channel):
+        with self.lock:
+            info = self._draft(sample).current.artifacts.get(channel)
+        if info is None:
+            raise UserError(f'No artifacts have been detected in {channel}.')
+        return info
+
+    def regions(self, sample):
+        with self.lock:
+            draft = self._draft(sample)
+            shape = self._image_shape(sample)
+            return {
+                'shapes': draft.current.shapes, 'edited': draft.edited,
+                'canUndo': bool(draft.history),
+                'artifacts': {
+                    channel: regions.describe(info, shape)
+                    for channel, info in draft.current.artifacts.items()
+                },
+            }
+
+    def removed(self, sample):
+        """One byte per cell, in the order of cells(): 1 if it is dropped."""
+        cells, _ = self._sample_cells('selectROIs', sample)
+        with self.lock:
+            selection = self._draft(sample).current
+        return regions.removed_cells(
+            selection, self._image_shape(sample),
+            cells.y.astype(int), cells.x.astype(int), self.config.delintMode
+        ).astype('u1').tobytes()
+
+    def edit_regions(self, sample, edit):
+        """Apply one edit from the browser to the sample's draft."""
+        def number(name, low, high):
+            try:
+                value = float(edit[name])
+            except (KeyError, TypeError, ValueError):
+                raise UserError(f'{name} must be a number.') from None
+            if not low <= value <= high:
+                raise UserError(f'{name} is out of range.')
+            return value
+
+        with self.lock:
+            self._check_idle()
+            draft = self._draft(sample)
+            action, channel = edit.get('action'), edit.get('channel')
+            if action == 'undo':
+                return draft.undo()
+            if action == 'save':
+                return self._save_regions(sample, draft)
+            if action == 'shapes':
+                return draft.change(replace(
+                    draft.current, shapes=regions.parse_shapes(edit.get('shapes'))))
+
+            if (not self.config.autoArtifactDetection
+                    or channel not in self.abx_channels):
+                raise UserError('Choose a marker for artifact detection.')
+            if action == 'detect':
+                sensitivity = None
+                if edit.get('sensitivity') is not None:
+                    sensitivity = int(number('sensitivity', 0, 255))
+                return self._start('detect', self._detect, sample, channel,
+                                   sensitivity)
+            info = self._artifact(sample, channel)
+            if action == 'clear':
+                info = None
+            elif action == 'tolerance':
+                info = regions.set_tolerance(
+                    info, edit.get('seed'), int(number('tolerance', 0, 255)))
+            elif action == 'add-seed':
+                info = regions.add_seed(
+                    info, number('y', -1, 1e7), number('x', -1, 1e7),
+                    self._image_shape(sample))
+            elif action == 'remove-seed':
+                info = regions.remove_seed(info, edit.get('seed'))
+            else:
+                raise UserError('Unknown edit.')
+            draft.change(draft.current.with_artifact(channel, info))
+
+    def _detect(self, sample, channel, sensitivity):
+        path, index = self._layer_source(sample, f'channel:{channel}')
+        levels = self._pyramid(str(path), index, os.path.getmtime(path))[0]
+        with TIFF_LOCK:  # the only level that the detector reads
+            levels = [level.persist() if i == regions.DOWNSCALE else level
+                      for i, level in enumerate(levels)]
+        info = regions.detect(levels, sensitivity)
+        with self.lock:
+            draft = self._draft(sample)
+            draft.change(draft.current.with_artifact(channel, info))
+        return {'channel': channel, 'found': len(info.seeds)}
+
+    def _save_regions(self, sample, draft):
+        report = self._read_report()
+        self._remember_output('selectROIs', self._choices(
+            'selectROIs', self._samples('selectROIs'), report))
+        selection = draft.current
+
+        polygons = []
+        for channel in self.abx_channels:
+            info = selection.artifacts.get(channel)
+            if self.config.autoArtifactDetection:
+                self.artifact_files.save(channel, sample, info)
+            if info is not None:
+                polygons += artifact_polygons(
+                    info.mask, self._image_shape(sample), channel)
+
+        saved = report.get('selectROIs') or {}
+        for key, value in (
+                (self.roi_key, [[kind, [list(v) for v in verts]]
+                                for kind, verts in selection.shapes]),
+                (AUTOMATED, polygons)):
+            samples = {s: v for s, v in (saved.get(key) or {}).items()
+                       if s != sample}
+            if value:
+                samples[sample] = value
+            saved[key] = samples
+        report['selectROIs'] = {k: v for k, v in saved.items() if v}
+        self._write_report(report, 'selectROIs')
+        self._mark_reviewed('selectROIs', [sample])
+        draft.saved = selection
+
+    # ----------------------------------------------------------------- jobs
+
+    def _start(self, kind, work, *args, **details):
+        """Run work(*args) in the background; the browser polls self.job."""
+        self.job = {'kind': kind, 'status': 'running', **details}
+
+        def run():
+            try:
+                job = {'status': 'done', **work(*args)}
+            except BaseException as e:  # shared helpers abort with SystemExit
+                if not isinstance(e, UserError):
+                    logger.exception('%s failed', kind)
+                job = {'status': 'error',
+                       'message': str(e) or 'See the terminal for details.'}
+            with self.lock:
+                self.job = {'kind': kind, **details, **job}
+
+        threading.Thread(target=run).start()
 
     def start_apply(self, step_name):
         """Filter the data and write the step's checkpoint in the background."""
@@ -417,43 +760,58 @@ class Session:
             )
             if step['status'] == 'locked':
                 raise UserError(step['reason'])
-            missing = [s['name'] for s in step['samples'] if s['cutoffs'] is None]
+            missing = [s['name'] for s in step['samples']
+                       if s['edited'] or not s['saved']]
             if missing:
                 raise UserError(
-                    'Save cutoffs for every sample first. Missing: '
-                    + ', '.join(missing)
+                    'Save every sample first. Not saved: ' + ', '.join(missing)
                 )
-            self.job = {'step': step_name, 'status': 'running'}
-        threading.Thread(target=self._apply, args=(step_name,)).start()
-
-    def _apply(self, step_name):
-        try:
-            before, after = self.apply(step_name)
-            job = {'status': 'done', 'before': before, 'after': after}
-        except BaseException as e:  # shared helpers abort with SystemExit
-            logger.exception('Applying %s failed', step_name)
-            job = {'status': 'error',
-                   'message': str(e) or 'See the terminal for details.'}
-        with self.lock:
-            self.job = {'step': step_name, **job}
+            self._start('apply', self.apply, step_name, step=step_name)
 
     def apply(self, step_name):
         step = STEPS[step_name]
         source = self._mtime(step.input_module)
         data = pd.read_parquet(self.checkpoint(step.input_module))
         report = self._read_report()
-        samples = natsorted(data['Sample'].unique())
-        plot_folder = os.path.join(self.config.outDir, step.plot_folder)
-        os.makedirs(plot_folder, exist_ok=True)
-
+        choices = self._choices(step_name, self._samples(step_name), report)
         before = len(data)
-        data = step.apply(
-            data, self.config, report, self.markers, samples, plot_folder
-        )
+        data = self._run_filter(step_name, data, report)
         save_checkpoint(data, self.config, step.module)
         with self.lock:
-            self._save_record(
-                step_name, source,
-                self._cutoffs(step_name, [str(s) for s in samples], report)
-            )
-        return before, len(data)
+            self._save_record(step_name, source, choices)
+        return {'before': before, 'after': len(data)}
+
+    def _run_filter(self, step_name, data, report):
+        """Call the same function that ends the step's napari module."""
+        config, markers = self.config, self.markers
+        samples = natsorted(data['Sample'].unique())
+
+        def folder(name):
+            path = os.path.join(config.outDir, name)
+            os.makedirs(path, exist_ok=True)
+            return path
+
+        if step_name == 'selectROIs':
+            if config.samplesForROISelection:
+                layers = {'ROI': (report.get('selectROIs') or {}).get(
+                    self.roi_key) or {}}
+                if config.autoArtifactDetection:
+                    for channel in self.abx_channels:
+                        layers[f'{channel}_seeds'] = {}
+                        layers[f'{channel}_mask'] = self.artifact_files.load(channel)
+                data = apply_roi_selections(
+                    data, config, self.layout, markers, self.abx_channels,
+                    layers, GlobalState(), folder('ROIs')
+                )
+            return reorganize_dfcolumns(
+                data, markers, config.dimensionEmbedding, config)
+        if step_name == 'intensityFilter':
+            return apply_intensity_cutoffs(
+                data, config, report, markers, samples, folder('intensity'))
+        if step_name == 'areaFilter':
+            return apply_area_cutoffs(
+                data, config, report, markers, samples, folder('area'))
+        dna_cycles, ratios = melt_last_ratio(data, config)
+        return apply_cycle_cutoffs(
+            data, config, report, markers, samples, folder('cycles'),
+            dna_cycles, ratios)

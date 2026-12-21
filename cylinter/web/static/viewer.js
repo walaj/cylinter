@@ -20,13 +20,13 @@ const TILE_FRAGMENT = `#version 300 es
 precision highp float; precision highp usampler2D;
 uniform usampler2D tile;
 uniform vec2 contrast;
-uniform float outlines;
+uniform vec4 paint;  // alpha 0: add the color to what is below
 in vec2 uv; out vec4 color;
 void main() {
   ivec2 size = textureSize(tile, 0);
   float value = float(texelFetch(tile, min(ivec2(uv * vec2(size)), size - 1), 0).r);
   float v = clamp((value - contrast.x) / (contrast.y - contrast.x), 0.0, 1.0);
-  color = outlines > 0.5 ? vec4(0.25, 0.9, 1, v * 0.8) : vec4(v, v, v, 1);
+  color = paint.a > 0.0 ? vec4(paint.rgb * v * paint.a, v * paint.a) : vec4(paint.rgb * v, 0);
 }`;
 const POINT_VERTEX = `#version 300 es
 layout(location = 0) in vec2 position;
@@ -50,7 +50,7 @@ uniform float opacity;
 in vec3 tint; out vec4 color;
 void main() {
   if (length(gl_PointCoord - 0.5) > 0.5) discard;
-  color = vec4(tint, opacity);
+  color = vec4(tint * opacity, opacity);
 }`;
 
 function program(gl, vertex, fragment) {
@@ -84,12 +84,14 @@ export class Viewer {
     this.emptyArray = gl.createVertexArray();
     this.pointArray = gl.createVertexArray();
     this.buffers = [gl.createBuffer(), gl.createBuffer()];
+    this.groupBuffer = gl.createBuffer();
     gl.bindVertexArray(this.pointArray);
     this.buffers.forEach((buffer, i) => {
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.enableVertexAttribArray(i);
       gl.vertexAttribPointer(i, i ? 1 : 2, gl.FLOAT, false, 0, 0);
     });
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.groupBuffer);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
     this.view = { x: 0, y: 0, zoom: 1 };  // image pixel at the centre; CSS px per image px
@@ -97,9 +99,13 @@ export class Viewer {
     this.tiles = new Map();
     this.requests = new Map();
     this.image = null;
-    this.points = { count: 0, first: 0, last: 0, valid: 0, range: [0, 1] };
+    // { name, info: { levels, contrast }, version, color, alpha, visible };
+    // drawn in order, those with `above` over the cells
+    this.layers = [];
+    this.points = { count: 0, first: 0, last: 0, valid: 0, range: [0, 1], groups: null };
     this.style = {};
-    this.contrast = {};
+    this.tool = null;  // gets pointer events before panning does
+    this.space = false;
     this.dirty = false;
     new ResizeObserver(() => { this.fitted ? this.fit() : this.draw(); }).observe(canvas);
     this.listen();
@@ -126,7 +132,7 @@ export class Viewer {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[i]);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     });
-    this.points = { count: values.length, first: 0, last: valid, valid, range };
+    this.points = { count: values.length, first: 0, last: valid, valid, range, groups: null };
     this.draw();
   }
 
@@ -136,18 +142,42 @@ export class Viewer {
     this.draw();
   }
 
+  // for cells in arbitrary order: flags[i] is 1 if cell i is removed
+  setRemoved(flags) {
+    const gl = this.gl, order = new Uint32Array(flags.length);
+    let kept = 0, end = flags.length;
+    for (let i = 0; i < flags.length; i++) order[flags[i] ? --end : kept++] = i;
+    gl.bindVertexArray(this.pointArray);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, order, gl.DYNAMIC_DRAW);
+    this.points.groups = { kept, count: flags.length };
+    this.draw();
+    return flags.length - kept;
+  }
+
   // ------------------------------------------------------------------- view
 
   get size() {
-    const [height, width] = this.image.layers.counterstain.levels[0];
+    const [height, width] = this.image.size;
     return { width, height };
+  }
+
+  // Image coordinates put the center of the first pixel at (0, 0), like the
+  // cell centroids and napari's shapes do.
+  toImage([px, py]) {
+    const { x, y, zoom } = this.view;
+    return [y + (py - this.canvas.clientHeight / 2) / zoom, x + (px - this.canvas.clientWidth / 2) / zoom];
+  }
+
+  toScreen([row, col]) {
+    const { x, y, zoom } = this.view;
+    return [(col - x) * zoom + this.canvas.clientWidth / 2, (row - y) * zoom + this.canvas.clientHeight / 2];
   }
 
   fit() {
     if (!this.image) return;
     const { width, height } = this.size;
     const { clientWidth: w, clientHeight: h } = this.canvas;
-    this.view = { x: width / 2, y: height / 2, zoom: Math.min(w / width, h / height) * 0.96 || 1 };
+    this.view = { x: width / 2 - 0.5, y: height / 2 - 0.5, zoom: Math.min(w / width, h / height) * 0.96 || 1 };
     this.fitted = true;
     this.draw();
   }
@@ -173,15 +203,25 @@ export class Viewer {
       const lines = e.deltaMode ? 16 : 1;
       this.zoomBy(Math.exp(-e.deltaY * lines * (e.ctrlKey ? 0.01 : 0.002)), e.offsetX, e.offsetY);
     }, { passive: false });
+    let drawing = null, press = null;  // pointer given to the tool; start of a possible click
     canvas.addEventListener('pointerdown', e => {
+      const at = [e.offsetX, e.offsetY];
       canvas.setPointerCapture(e.pointerId);
-      pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
+      const free = e.button === 0 && !this.space && !pointers.size && drawing === null && this.image;
+      if (free && this.tool?.down(at, e)) { drawing = e.pointerId; return; }
+      press = free ? at : null;
+      pointers.set(e.pointerId, at);
       canvas.classList.add('dragging');
     });
     canvas.addEventListener('pointermove', e => {
-      const before = pointers.get(e.pointerId);
-      if (!before) return;
       const now = [e.offsetX, e.offsetY];
+      if (e.pointerId === drawing) { this.tool.drag(now, e); return; }
+      const before = pointers.get(e.pointerId);
+      if (!before) { if (this.image) this.tool?.hover(now); return; }
+      if (press) {
+        if (Math.hypot(now[0] - press[0], now[1] - press[1]) < 4) return;
+        press = null;
+      }
       const other = [...pointers].find(([id]) => id !== e.pointerId)?.[1];
       if (other) {
         const spread = p => Math.hypot(p[0] - other[0], p[1] - other[1]) || 1;
@@ -194,12 +234,29 @@ export class Viewer {
       }
       pointers.set(e.pointerId, now);
     });
+    canvas.addEventListener('pointerup', e => {
+      if (e.pointerId === drawing) { drawing = null; this.tool.up([e.offsetX, e.offsetY]); return; }
+      if (press && pointers.size === 1) this.tool?.click(press);
+      press = null;
+    });
+    canvas.addEventListener('pointercancel', () => {
+      if (drawing !== null) this.tool.cancel();
+      drawing = press = null;
+    });
     for (const type of ['pointerup', 'pointercancel']) {
       canvas.addEventListener(type, e => {
         pointers.delete(e.pointerId);
         if (!pointers.size) canvas.classList.remove('dragging');
       });
     }
+    canvas.addEventListener('dblclick', () => this.tool?.doubleClick());
+    addEventListener('keydown', e => {
+      if (e.code !== 'Space' || e.target.closest('button, input, select')) return;
+      e.preventDefault();
+      this.space = true;
+    });
+    addEventListener('keyup', e => { if (e.code === 'Space') this.space = false; });
+    addEventListener('blur', () => { this.space = false; });
   }
 
   // ---------------------------------------------------------------- drawing
@@ -224,30 +281,31 @@ export class Viewer {
     const transform = [sx, sy, -x * sx, -y * sy];
     const wanted = [];
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    if (this.style.counterstain) this.drawLayer('counterstain', transform, ratio, wanted);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);  // colors are premultiplied
+    const shown = this.layers.filter(layer => layer.visible && layer.info);
+    for (const layer of shown) if (!layer.above) this.drawLayer(layer, transform, ratio, wanted);
     if (this.points.count) this.drawPoints(transform, ratio);
-    if (this.style.outlines) this.drawLayer('outlines', transform, ratio, wanted);
+    for (const layer of shown) if (layer.above) this.drawLayer(layer, transform, ratio, wanted);
     this.fetchTiles(wanted);
     this.onView(this.view);
   }
 
   visibleTiles(layer, level) {
-    const levels = this.image.layers[layer].levels, size = this.image.tileSize;
+    const { levels } = layer.info, size = this.image.tileSize;
     const [height, width] = levels[level];
     const full = this.size;
     const fx = full.width / width, fy = full.height / height;  // image px per level px
     const { x, y, zoom } = this.view;
     const hw = this.canvas.clientWidth / 2 / zoom, hh = this.canvas.clientHeight / 2 / zoom;
-    const from = (v, f) => Math.max(0, Math.floor(v / f / size));
-    const to = (v, f, n) => Math.min(Math.ceil(n / size) - 1, Math.floor(v / f / size));
+    const from = (v, f) => Math.max(0, Math.floor((v + 0.5) / f / size));
+    const to = (v, f, n) => Math.min(Math.ceil(n / size) - 1, Math.floor((v + 0.5) / f / size));
     const tiles = [];
     for (let row = from(y - hh, fy); row <= to(y + hh, fy, height); row++) {
       for (let col = from(x - hw, fx); col <= to(x + hw, fx, width); col++) {
         const w = Math.min(size, width - col * size), h = Math.min(size, height - row * size);
         tiles.push({
-          key: `${layer}/${level}/${row}/${col}`, w, h,
-          rect: [col * size * fx, row * size * fy, w * fx, h * fy],
+          key: `${encodeURIComponent(layer.name)}/${level}/${row}/${col}?${layer.version || ''}`, w, h,
+          rect: [col * size * fx - 0.5, row * size * fy - 0.5, w * fx, h * fy],
         });
       }
     }
@@ -255,8 +313,7 @@ export class Viewer {
   }
 
   drawLayer(layer, transform, ratio, wanted) {
-    const info = this.image.layers[layer];
-    if (!info) return;
+    const { info } = layer;
     const gl = this.gl, { p, u } = this.tileProgram;
     const fullWidth = this.size.width, coarsest = info.levels.length - 1;
     // the coarsest level that still has a pixel for every screen pixel
@@ -266,8 +323,8 @@ export class Viewer {
 
     gl.useProgram(p);
     gl.bindVertexArray(this.emptyArray);
-    gl.uniform2fv(u.contrast, this.contrast[layer] || info.contrast);
-    gl.uniform1f(u.outlines, layer === 'outlines' ? 1 : 0);
+    gl.uniform2fv(u.contrast, layer.contrast || info.contrast);
+    gl.uniform4f(u.paint, ...layer.color, layer.alpha || 0);
     // fine to coarse; the stencil lets coarser tiles fill only the gaps
     gl.enable(gl.STENCIL_TEST);
     gl.clear(gl.STENCIL_BUFFER_BIT);
@@ -298,7 +355,7 @@ export class Viewer {
 
   drawPoints(transform, ratio) {
     const gl = this.gl, { p, u } = this.pointProgram, s = this.style;
-    const { count, first, last, valid, range } = this.points;
+    const { count, first, last, valid, range, groups } = this.points;
     gl.useProgram(p);
     gl.bindVertexArray(this.pointArray);
     gl.uniform4fv(u.transform, transform);
@@ -309,15 +366,18 @@ export class Viewer {
     gl.uniform2fv(u.range, range);
     gl.uniform3fv(u.ramp, VIRIDIS.flat().map(v => v / 255));
     const run = (from, to) => { if (to > from) gl.drawArrays(gl.POINTS, from, to - from); };
+    const pick = (from, to) => {
+      if (to > from) gl.drawElements(gl.POINTS, to - from, gl.UNSIGNED_INT, from * 4);
+    };
     if (s.removed) {
       gl.uniform4f(u.flat_color, ...REMOVED.map(v => v / 255), 1);
-      run(0, first);
-      run(last, valid);
+      if (groups) pick(groups.kept, groups.count);
+      else { run(0, first); run(last, valid); }
     }
     if (s.kept) {
       gl.uniform4f(u.flat_color, 0, 0, 0, 0);
-      run(first, last);
-      run(valid, count);
+      if (groups) pick(0, groups.kept);
+      else { run(first, last); run(valid, count); }
     }
   }
 

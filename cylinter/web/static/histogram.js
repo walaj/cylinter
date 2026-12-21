@@ -23,10 +23,12 @@ export class Histogram {
   constructor(canvas, { onStart, onChange }) {
     this.canvas = canvas;
     this.data = this.gmm = this.cutoffs = null;
+    this.values = null;  // ascending, so bars can be recounted at any zoom
+    this.view = null;  // visible range, or null for everything
     this.label = '';
     new ResizeObserver(() => this.draw()).observe(canvas);
 
-    let active = null;
+    let active = null, pan = null;
     const nearest = e => {
       if (!this.cutoffs) return null;
       const d = this.cutoffs.map(v => Math.abs(this.toPixel(v) - e.offsetX));
@@ -37,23 +39,81 @@ export class Histogram {
     };
     canvas.addEventListener('pointerdown', e => {
       active = nearest(e);
-      if (active === null) return;
+      if (!this.data) return;
       canvas.setPointerCapture(e.pointerId);
-      onStart();
+      if (active !== null) onStart();
+      else if (this.view) pan = { at: e.offsetX, view: this.view };
     });
     canvas.addEventListener('pointermove', e => {
       canvas.style.cursor = active !== null || nearest(e) !== null ? 'ew-resize' : 'default';
+      if (pan) {
+        const [from, to] = pan.view, shift = (pan.at - e.offsetX) / this.plotWidth * (to - from);
+        this.setView([from + shift, to + shift]);
+      }
       if (active === null) return;
       const next = [...this.cutoffs], [from, to] = this.domain;
       const value = Math.min(Math.max(this.toValue(e.offsetX), from), to);
       next[active] = active ? Math.max(value, next[0]) : Math.min(value, next[1]);
       onChange(next);
     });
-    for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, () => { active = null; });
+    for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, () => { active = pan = null; });
+    canvas.addEventListener('wheel', e => {
+      if (!this.data) return;
+      e.preventDefault();
+      const [from, to] = this.domain, at = this.toValue(e.offsetX);
+      const factor = Math.exp((e.deltaY + e.deltaX) * (e.deltaMode ? 16 : 1) * 0.002);
+      this.setView([at - (at - from) * factor, at + (to - at) * factor]);
+    }, { passive: false });
+  }
+
+  setView([from, to]) {
+    const [low, high] = this.full, width = to - from;
+    if (width >= high - low) this.view = null;
+    else if (width > (high - low) * 1e-5) {
+      from = Math.min(Math.max(from, low), high - width);
+      this.view = [from, from + width];
+    }
+    this.draw();
+  }
+
+  // A few extreme cells can squeeze all others into one bar: start with a
+  // view of the bulk of the cells, unless that is nearly everything anyway.
+  focus(always = false) {
+    const { values, valid } = this, [low, high] = this.full;
+    const at = q => values[Math.min(Math.floor(q * valid), valid - 1)];
+    const spread = at(0.75) - at(0.25);
+    const margin = spread * (always ? 2 : 6);
+    let from = at(0.25) - margin, to = at(0.75) + margin;
+    if (this.cutoffs && this.cutoffs[0] !== this.cutoffs[1]) {
+      from = Math.min(from, this.cutoffs[0] - spread);
+      to = Math.max(to, this.cutoffs[1] + spread);
+    }
+    [from, to] = [Math.max(from, low), Math.min(to, high)];
+    this.view = spread > 0 && (always || to - from < 0.6 * (high - low)) ? [from, to] : null;
+    this.draw();
+  }
+
+  get domain() { return this.view || this.full; }
+
+  below(limit) {
+    let from = 0, to = this.valid;
+    while (from < to) {
+      const middle = (from + to) >> 1;
+      if (this.values[middle] < limit) from = middle + 1; else to = middle;
+    }
+    return from;
+  }
+
+  bars() {
+    if (!this.view) return this.data;
+    const [from, to] = this.view, n = this.data.counts.length;
+    const edges = Array.from({ length: n + 1 }, (_, i) => from + (to - from) * i / n);
+    const ranks = edges.map(v => this.below(v));
+    return { edges, counts: ranks.slice(1).map((v, i) => v - ranks[i]) };
   }
 
   // a little wider than the data, so a cutoff can be dragged clear of all cells
-  get domain() {
+  get full() {
     const { edges } = this.data, from = edges[0], to = edges[edges.length - 1];
     const pad = (to - from) * 0.02 || 0.5;
     return [from - pad, to + pad];
@@ -80,7 +140,7 @@ export class Histogram {
     const c = canvas.getContext('2d');
     c.scale(ratio, ratio);
     c.font = '12px "Avenir Next", Avenir, "Segoe UI", sans-serif';
-    const { counts, edges } = this.data, base = height - MARGIN.bottom, tall = base - MARGIN.top;
+    const { counts, edges } = this.bars(), base = height - MARGIN.bottom, tall = base - MARGIN.top;
     const top = counts.reduce((a, b) => Math.max(a, b), 1);
     const right = MARGIN.left + this.plotWidth;
 
@@ -120,17 +180,29 @@ export class Histogram {
     c.restore();
 
     if (this.gmm) {
-      const peak = Math.max(...this.gmm.curves.flatMap(curve => curve.y));
+      const peak = Math.max(...this.gmm.curves.map(curve => curve.peak));
       c.strokeStyle = '#fff';
       c.lineWidth = 1.5;
       c.setLineDash([5, 4]);
-      for (const { x, y } of this.gmm.curves) {
+      for (const { mean, sd, peak: own } of this.gmm.curves) {
         c.beginPath();
-        x.forEach((v, i) => c.lineTo(this.toPixel(v), base - y[i] / peak * tall));
+        for (let x = MARGIN.left; x <= right; x += 2) {
+          c.lineTo(x, base - own / peak * Math.exp(-(((this.toValue(x) - mean) / sd) ** 2) / 2) * tall);
+        }
         c.stroke();
       }
       c.setLineDash([]);
     }
+    if (this.view) {
+      const left = this.below(this.view[0]), more = this.valid - this.below(this.view[1]);
+      const cellsText = n => `${n.toLocaleString()} cell${n > 1 ? 's' : ''}`;
+      c.fillStyle = COLORS.text;
+      c.textAlign = 'left';
+      if (left) c.fillText(`◂ ${cellsText(left)} further left`, MARGIN.left + 4, base + 29);
+      c.textAlign = 'right';
+      if (more) c.fillText(`${cellsText(more)} further right ▸`, right, base + 29);
+    }
+    this.onView?.();
     if (this.cutoffs) {
       this.cutoffs.forEach((v, i) => {
         // typed cutoffs may lie outside the plot
