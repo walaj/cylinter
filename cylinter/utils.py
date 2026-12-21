@@ -28,6 +28,7 @@ import napari
 import zarr
 import dask.array as da
 import tifffile
+from PIL import Image, ImageDraw
 
 import skimage
 from skimage.filters.rank import minimum as rank_min
@@ -186,10 +187,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}", 
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation outlines for sample {sample_name} '
-                                'not found.'
-                                )
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation outlines for sample {sample_name} not found; '
+                        'continuing without them.'
+                    )
                 
                 try:
                     glob.glob(
@@ -197,10 +198,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}",
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation mask for sample {sample_name} '
-                                'not found.'
-                                )
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation mask for sample {sample_name} not found; '
+                        'continuing without it.'
+                    )
 
             markers_filepath = os.path.join(self.inDir, 'markers.csv')
             return 'mcmicro_TMA', markers_filepath
@@ -256,10 +257,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}", 
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation outlines for sample {sample_name} '
-                                'not found.'
-                                )
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation outlines for sample {sample_name} not found; '
+                        'continuing without them.'
+                    )
                 
                 try:
                     glob.glob(
@@ -267,9 +268,10 @@ def _input_check(self):
                                      f"{segmentation_method}-{sample_name}",
                                      f"{segmentation_object}*.tif"))[0]
                 except IndexError:
-                    logger.info(f'Aborting; segmentation mask for sample {sample_name} '
-                                'not found.')
-                    sys.exit()
+                    logger.warning(
+                        f'Segmentation mask for sample {sample_name} not found; '
+                        'continuing without it.'
+                    )
 
             # check that all markers.csv files are identical (if not, which is one is correct?)
             if not all(markers.equals(markers_list[0]) for markers in markers_list):
@@ -328,11 +330,18 @@ def _input_check(self):
     return 'standard', markers_filepath
 
 
+def _first_match(pattern):
+    """Return the first path matching a glob pattern, or None."""
+
+    matches = sorted(glob.glob(pattern))
+    return matches[0] if matches else None
+
+
 def get_filepath(self, check, sample, file_type):
     """Return the path to a sample's input file.
 
-    In the standard layout, None is returned (rather than raising) when an
-    optional segmentation outline ("SEG") or mask ("MASK") file is absent.
+    None is returned (rather than raising) when an optional segmentation
+    outline ("SEG") or mask ("MASK") file is absent.
     """
 
     sampleMetadata_key = next(
@@ -367,15 +376,15 @@ def get_filepath(self, check, sample, file_type):
             file_path = glob.glob(
                 os.path.join(self.inDir, 'dearray', f"{sample_name}.*tif"))[0]
         if file_type == 'SEG':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, 'qc/s3seg',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
         if file_type == 'MASK':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, 'segmentation',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
 
     elif check == 'mcmicro_WSI':
         sample_name = sampleMetadata_key.split('--')[0]
@@ -390,15 +399,15 @@ def get_filepath(self, check, sample, file_type):
             file_path = glob.glob(
                 os.path.join(self.inDir, sample_name, 'registration', f"{sample_name}.*tif"))[0]
         if file_type == 'SEG':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, sample_name, 'qc/s3seg',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
         if file_type == 'MASK':
-            file_path = glob.glob(
+            file_path = _first_match(
                 os.path.join(self.inDir, sample_name, 'segmentation',
                              f"{segmentation_method}-{sample_name}", 
-                             f"{segmentation_object}*.tif"))[0]
+                             f"{segmentation_object}*.tif"))
 
     return file_path
 
@@ -1400,6 +1409,103 @@ def sample_mask(mask, shape, ys, xs):
     rows = _nearest_source_index(shape[0], mask.shape[0])[ys]
     cols = _nearest_source_index(shape[1], mask.shape[1])[xs]
     return mask[rows, cols]
+
+
+def _shape_polygon(shape_type, verts):
+    """Polygon vertices, as (x, y) tuples, used to rasterize a napari shape."""
+
+    # snap any floating point verts to array
+    selection_verts = np.round(verts).astype(int)
+
+    if shape_type == 'ellipse':
+        vertices, triangles = triangulate_ellipse(selection_verts)
+
+        # flip 2-tuple coordinates returned by triangulate_ellipse()
+        return [tuple(reversed(tuple(i))) for i in vertices]
+
+    return list(tuple(zip(selection_verts[:, 1], selection_verts[:, 0])))
+
+
+def shapes_to_mask(layer_data, shape):
+    """Boolean image of the given shape that is True inside napari shapes.
+
+    layer_data is a list of (shape_type, vertices) pairs. This allocates a
+    full-resolution image; use shapes_contain() to test cell centroids.
+    """
+
+    ih, iw = shape
+    img = Image.new('L', (iw, ih))
+    for shape_type, verts in layer_data:
+        ImageDraw.Draw(img).polygon(
+            _shape_polygon(shape_type, verts), outline=1, fill=1)
+
+    return np.array(img, dtype=bool)
+
+
+def shapes_contain(layer_data, shape, ys, xs, max_pixels=2**26):
+    """Whether pixel coordinates (ys, xs) fall inside napari shapes.
+
+    Equivalent to shapes_to_mask(layer_data, shape)[ys, xs], but the shapes
+    are rasterized in horizontal strips of at most max_pixels pixels that
+    span only the columns and rows the shapes can touch, so memory use does
+    not grow with the image size. Strips are shifted in y only, by whole
+    pixels, which leaves the rasterization unchanged.
+    """
+
+    ih, iw = shape
+    ys = np.asarray(ys)
+    xs = np.asarray(xs)
+    inside = np.zeros(ys.shape, dtype=bool)
+    if ys.size and (ys.min() < -ih or ys.max() >= ih or
+                    xs.min() < -iw or xs.max() >= iw):
+        raise IndexError('cell centroid lies outside of the image bounds')
+    ys = np.where(ys < 0, ys + ih, ys)
+    xs = np.where(xs < 0, xs + iw, xs)
+
+    polygons = [
+        np.asarray(_shape_polygon(shape_type, verts), dtype=float)
+        for shape_type, verts in layer_data
+    ]
+    polygons = [i for i in polygons if len(i)]
+    if not polygons or not ys.size:
+        return inside
+
+    # rows and columns the shapes can touch (with a margin), within the image
+    every = np.concatenate(polygons)
+    width = int(min(iw, np.ceil(every[:, 0].max()) + 2))
+    top = int(max(0, np.floor(every[:, 1].min()) - 2))
+    bottom = int(min(ih, np.ceil(every[:, 1].max()) + 2))
+    if width <= 0 or bottom <= top:
+        return inside
+
+    candidates = np.flatnonzero((xs < width) & (ys >= top) & (ys < bottom))
+    if not candidates.size:
+        return inside
+    cys = ys[candidates]
+    cxs = xs[candidates]
+
+    strip_height = max(1, max_pixels // width)
+    for start in range(top, bottom, strip_height):
+        stop = min(start + strip_height, bottom)
+        rows = (cys >= start) & (cys < stop)
+        if not rows.any():
+            continue
+        img = Image.new('L', (width, stop - start))
+        draw = ImageDraw.Draw(img)
+        for shape_type, verts in layer_data:
+            vertices = _shape_polygon(shape_type, verts)
+            if not len(vertices):
+                continue
+            # coordinates are truncated to integers when drawn, so truncate
+            # before shifting to keep the result identical
+            draw.polygon(
+                [(int(x), int(y) - start) for x, y in vertices],
+                outline=1, fill=1)
+        strip = np.asarray(img)
+        inside[candidates[rows]] = strip[cys[rows] - start, cxs[rows]] != 0
+        del strip, img, draw
+
+    return inside
 
 
 @dataclass

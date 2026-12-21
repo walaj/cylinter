@@ -26,7 +26,8 @@ from cylinter.modules.setContrast import select_samples
 from cylinter.web.gates import suggest_gate
 from cylinter.web.server import make_server
 from cylinter.utils import (
-    _open_tiff_cached, artifact_detector_v3, single_channel_pyramid
+    _open_tiff_cached, artifact_detector_v3, shapes_to_mask,
+    single_channel_pyramid
 )
 from cylinter.web import regions
 from cylinter.web.regions import UserError
@@ -1246,3 +1247,28 @@ def test_results_without_masks_groups_or_types(results_session):
     assert 'mask' in about['problem']
     config.controlGroups = ['X-FALSE']  # nothing to compare, but no crash
     Session(config, session.config_path).apply('curateThumbnails')
+
+
+def test_region_preview_matches_result_at_every_pixel():
+    # curved and slanted edges far from the left border, where drawing only
+    # the area around a region used to misplace single pixels
+    rng = np.random.default_rng(0)
+    height, width = 180, 900
+    ys, xs = (i.ravel() for i in np.mgrid[0:height, 0:width])
+    for i in range(150):
+        cy, cx = rng.uniform(0, height), rng.uniform(300, width)
+        ry, rx = rng.uniform(5, 90), rng.uniform(5, 300)
+        if i % 2:
+            kind = 'ellipse'
+            verts = [[cy - ry, cx - rx], [cy - ry, cx + rx],
+                     [cy + ry, cx + rx], [cy + ry, cx - rx]]
+        else:
+            kind = 'polygon'
+            angles = np.sort(rng.uniform(0, 2 * np.pi, 6))
+            verts = np.c_[cy + ry * np.sin(angles),
+                          cx + rx * np.cos(angles)].tolist()
+        shapes = regions.parse_shapes([[kind, verts]])
+        np.testing.assert_array_equal(
+            regions.removed_cells(
+                regions.Selection(shapes), (height, width), ys, xs, True),
+            shapes_to_mask(shapes, (height, width)).ravel())

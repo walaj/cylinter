@@ -12,11 +12,10 @@ import pickle
 from dataclasses import dataclass, field, replace
 
 import numpy as np
-from PIL import Image, ImageDraw
 from skimage.morphology import flood
 
 from ..utils import (
-    ArtifactInfo, artifact_detector_v3, sample_mask, triangulate_ellipse
+    ArtifactInfo, artifact_detector_v3, sample_mask, shapes_contain
 )
 
 DOWNSCALE = 2  # pyramid level used for artifact detection, as in napari
@@ -112,40 +111,11 @@ def parse_shapes(value):
         raise UserError('The region outline is not valid.') from None
 
 
-def cells_in_shapes(shapes, image_shape, ys, xs):
-    """Whether each cell lies in any shape.
-
-    Draws shapes the way apply_roi_selections() does, but only within their
-    bounding boxes, so it is fast enough to follow edits of large images.
-    """
-    height, width = image_shape
-    inside = np.zeros(len(ys), dtype=bool)
-    for kind, verts in shapes:
-        verts = np.array(verts)
-        if kind == 'ellipse':
-            verts = triangulate_ellipse(verts)[0]
-        top, left = np.maximum(np.floor(verts.min(axis=0)).astype(int), 0)
-        bottom, right = np.minimum(
-            np.ceil(verts.max(axis=0)).astype(int) + 1, (height, width))
-        if bottom <= top or right <= left:
-            continue
-        near = np.flatnonzero(
-            (ys >= top) & (ys < bottom) & (xs >= left) & (xs < right))
-        if not len(near):
-            continue
-        image = Image.new('L', (int(right - left), int(bottom - top)))
-        ImageDraw.Draw(image).polygon(
-            [(x, y) for y, x in (verts - [top, left]).tolist()],
-            outline=1, fill=1
-        )
-        mask = np.array(image, dtype=bool)
-        inside[near] |= mask[ys[near] - top, xs[near] - left]
-    return inside
-
-
 def removed_cells(selection, image_shape, ys, xs, remove_inside):
     """Whether each cell is dropped by apply_roi_selections()."""
-    removed = cells_in_shapes(selection.shapes, image_shape, ys, xs)
+    removed = np.zeros(len(ys), dtype=bool)
+    if selection.shapes:
+        removed = shapes_contain(selection.shapes, image_shape, ys, xs)
     if not remove_inside:
         removed = ~removed
     for info in selection.artifacts.values():

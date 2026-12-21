@@ -1,0 +1,81 @@
+# Example CyLinter config: LSP30858_P201 whole-slide image (64 channels,
+# 56,200 x 62,149 px, 299 GB OME-TIFF, 429,046 cells).
+# See "Running on MCMICRO output" in README.md. Replace /path/to with the
+# folder that holds the input directory; settings below sampleMetadata to
+# classes are the ones to review, the rest are CyLinter defaults.
+#
+# sampleMetadata: "<sample>--<segmentation>_<object>":
+#   [sample name, condition, condition abbreviation, group, replicate]
+# markersToExclude: background channels and failed antibodies; names must
+#   match the table's column headers exactly.
+
+inDir: /path/to/p201_mcmicro
+outDir: /path/to/out_LSP30858_P201
+sampleMetadata:
+  LSP30858_P201--unmicst_cellRing: [LSP30858_P201, cond A, A, X-TRUE, 1]
+samplesToExclude: []
+counterstainChannel: DNA1
+markersToExclude: [bg488, bg555, bg647, CD21_FAIL, CD8a_FAIL]
+samplesForROISelection: [LSP30858_P201]
+controlGroups: [X-TRUE]
+gating: false
+classes: null
+FDRCorrection: false
+artifactDetectionMethod: classical
+autoArtifactDetection: true
+channelExclusionsClustering: []
+channelExclusionsClusteringQC: []
+channelExclusionsGating: []
+channelExclusionsPCA: []
+colormapAnnotationClustering: Sample
+colormapAnnotationQC: Sample
+conditionsToSilhouette: []
+delintMode: true
+denominatorCluster: null
+dimensionEmbedding: 2
+dimensionPCA: 2
+distanceCutoff: 0.15
+earlyExaggeration: 12.0
+earlyExaggerationQC: 12.0
+embeddingAlgorithm: UMAP
+embeddingAlgorithmQC: UMAP
+fracForEmbedding: 1.0
+hexbinGridSize: 20
+hexbins: false
+labelPoints: true
+learningRateTSNE: 200.0
+learningRateTSNEQC: 200.0
+learningRateUMAP: 1.0
+learningRateUMAPQC: 1.0
+metaQC: false
+metric: euclidean
+metricQC: euclidean
+minDist: 0.1
+minDistQC: 0.1
+nNeighbors: 6
+nNeighborsQC: 6
+normalizeTissueCounts: true
+numBinsArea: 50
+numBinsCorrelation: 50
+numBinsIntensity: 50
+numThumbnails: 25
+percentDataPerChunk: 0.2
+perplexity: 50.0
+perplexityQC: 50.0
+pixelSize: null
+pointSize: 90.0
+randomStateQC: 5
+randomStateTSNE: 5
+randomStateUMAP: 5
+repulsionStrength: 5.0
+repulsionStrengthQC: 5.0
+samplesToRemoveClustering: []
+samplesToRemoveClusteringQC: []
+samplesToRemoveGating: []
+samplesToRemovePCA: []
+segOutlines: true
+showAbChannels: true
+vectorThreshold: 100
+windowSize: 30
+xCoordinateCol: X_centroid
+yCoordinateCol: Y_centroid

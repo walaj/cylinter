@@ -16,6 +16,8 @@ less memory, run faster, and tolerate missing `seg/` and `mask/` inputs —
   this fork's commits.
 - Add the upstream remote on a fresh clone:
   `git remote add upstream https://github.com/labsyspharm/cylinter.git`
+- `origin` is an HTTPS URL; if no HTTPS credential is stored, push over SSH:
+  `git push git@github.com:walaj/cylinter.git master`.
 
 History note: before Dec 2026 `master` was an older fork state (last commit
 `505db38`: 3 commits on a Dec-2024 upstream, no memory optimizations). Its
@@ -42,7 +44,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (104 tests; new helpers are checked against reference implementations of
+  (120 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -140,6 +142,9 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
     `app.js` clicks it and the CSS shows the letter on buttons.
   - `fromPercentile` in `app.js` repeats numpy's percentile arithmetic so
     that live counts are exact; a test compares the formula with numpy.
+  - The live count of cells in regions and the saved result both use
+    `shapes_contain`. Do not shift shapes sideways to draw them: Pillow then
+    places some edge pixels differently.
   - Region edits are drafts on the server until saved. They are stored where
     napari keeps them: shapes in the report, artifact masks in
     `outDir/ROIs/masks/classical/*.pkl`. Only `classical` detection is
@@ -155,12 +160,15 @@ Helpers added by this fork (prefer them over re-implementing):
 `read_segmentation`, `remove_layer`, `single_channel_pyramid` /
 `image_shape` / `open_tiff` (cached handles, memory-mapped flat TIFFs),
 `upscale_mask` / `sample_mask` (pixel-exact match to `upscale`),
-`prune_outliers`.
+`shapes_contain` (ROI test at cell centroids, rasterized in strips;
+`shapes_to_mask` is the full-image reference), `prune_outliers`.
 
 ## What has been done
 
-- Seg/mask optional; config file may live outside the input folder; old
-  configs without `xCoordinateCol`/`yCoordinateCol`/`pixelSize` load.
+- Seg/mask optional (standard and MCMICRO layouts; s3seg writes outlines
+  for one object only, so `cellRing` keys have none); config file may live
+  outside the input folder; old configs without
+  `xCoordinateCol`/`yCoordinateCol`/`pixelSize` load.
 - Memory: column-selective CSV import, single-pass outlier pruning, metaQC
   reads checkpoints lazily, artifact masks applied and displayed at native
   low resolution, index-based row dropping, memory-mapped flat TIFFs.
@@ -177,19 +185,56 @@ Helpers added by this fork (prefer them over re-implementing):
   metaQC 8.2 -> 2.5, intensityFilter 5.4 -> 4.1, areaFilter 4.9 -> 3.8,
   cycleCorrelation 6.2 -> 4.9, selectROIs 8.3 -> 7.8; PCA, setContrast,
   gating, logTransform unchanged.
+- Real data, headless (Dec 2026), MCMICRO WSI layout, checkpoints identical
+  to the reference for aggregateData through gating: exemplar-001 (8,665
+  cells) and LSP30858_P201 (64 channels, 56,200 x 62,149 px, 299 GB image,
+  429,046 cells, `cellRing` key). P201 peak RSS, upstream -> fork:
+  selectROIs 16.8 -> 2.2 GB (ROIs were rasterized into a full-image mask),
+  metaQC 2.6 -> 0.8, aggregateData 1.9 -> 1.1, pruneOutliers 2.1 -> 1.2,
+  cycleCorrelation 3.0 -> 2.2.
+
+## Real test data
+
+Kept outside the repo in `~/data/cylinter_test/` (not in git):
+`smoke_mcmicro/` and `p201_mcmicro/` (MCMICRO WSI layout: `<inDir>/markers.csv`
+and `<inDir>/<sample>/{markers.csv,quantification,registration,segmentation,qc}`),
+configs `smoke_*.yml` / `p201_cellRing.yml` (headless runs, outputs in
+`out_*`; `_ref` = upstream) and `smoke_interactive.yml` /
+`p201_interactive.yml` (fresh `outDir`s for a human-driven run), and
+`upstream_ref/` (git worktree of upstream with the reference fix). Copies of
+the configs with placeholder paths are in `examples/`, described in the
+README; `tests/regression/mkcfg_mcmicro.py` and `seed_mcmicro.py` regenerate
+the configs, markers files and seeded reports. The data fills the disk
+(about 300 GB; under 50 GB was free afterwards). Sources: image and channel names
+under `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/`;
+P201 tables, masks, nucleiRing outlines and CyLinter-format `markers.csv`
+are public in `gs://wala-lab-public/cylinter/p201_mcmicro/` (already in the
+layout above; world-readable, so every download is billed egress). The
+exemplar's MCMICRO output is only on the owner's private storage.
+
+- MCMICRO's own `markers.csv` for these runs is headerless; CyLinter needs
+  `channel_number,cycle_number,marker_name`, with `marker_name` equal to the
+  table's column headers (repeats carry `_1`/`_2`; four P201 names end in a
+  space: `LysozymeC `, `DNA10 `, `DNA7 `, `ARG1 `).
+- Upstream cannot run a `cellRing` key (no outlines file); to get a
+  reference, temporarily symlink the mask as
+  `qc/s3seg/unmicst-<sample>/cellRingOutlines.ome.tif`.
 
 ## Not yet done / open questions
 
-- **No real data has been run end to end.** Next step:
-  run a real dataset end to end, interactively.
+- **Real data has only been run headlessly** (mocked viewer, cutoffs seeded
+  from table percentiles, no artifact masks) and, for exemplar-001, in the
+  browser. Next step: run P201 interactively. clustering, clustermap,
+  frequencyStats and curateThumbnails have not been run on P201.
 - Interactive paths are untested by a human: sliders, ROI drawing, artifact
   detection tools, gating, the pruneOutliers and metaQC GUIs. Only a
   mocked-viewer run and one hidden-viewer check of the artifact overlay.
 - `cylinter/web` was checked in headless Chrome on synthetic data and on
   `~/multiplex-data/cylinter_exemplar-001` (MCMICRO exemplar, 8,665 cells;
-  the example dataset to use). Output identical to the pipeline; not yet
-  used by a human.
-- MCMICRO-layout inputs were not exercised (code kept as upstream).
+  the example dataset to use). Output identical to the pipeline. The owner
+  has used it up to pruneOutliers; not yet tried on images as large as P201.
+- MCMICRO TMA layout (`dearray/`) was not exercised. With the MCMICRO WSI
+  layout, `cylinter/web` was only checked to start and import the cells.
 - `clustering` was compared with the code before the web split (identical, 2D
   and 3D, UMAP and t-SNE, and through the napari buttons).
 - `gating` with gates and classes was compared with the code before the web

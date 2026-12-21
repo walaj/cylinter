@@ -174,6 +174,56 @@ def test_non_standard_layout_with_plain_keys_aborts(tmp_path):
         utils.input_check(make_qc(tmp_path))
 
 
+def make_mcmicro_wsi(tmp_path, outlines=('nucleiRing',), masks=('nucleiRing', 'cellRing')):
+    markers = pd.DataFrame({
+        'channel_number': [1, 2], 'cycle_number': [1, 1], 'marker_name': ['DNA1', 'CD3']})
+    markers.to_csv(tmp_path / 'markers.csv', index=False)
+    sample = tmp_path / 'S1'
+    for sub in ('quantification', 'registration', 'qc/s3seg/unmicst-S1',
+                'segmentation/unmicst-S1'):
+        (sample / sub).mkdir(parents=True)
+    markers.to_csv(sample / 'markers.csv', index=False)
+    (sample / 'registration' / 'S1.ome.tif').write_bytes(b'')
+    for obj in ('nucleiRing', 'cellRing'):
+        (sample / 'quantification' / f'S1--unmicst_{obj}.csv').write_bytes(b'')
+    for obj in outlines:
+        (sample / 'qc/s3seg/unmicst-S1' / f'{obj}Outlines.ome.tif').write_bytes(b'')
+    for obj in masks:
+        (sample / 'segmentation/unmicst-S1' / f'{obj}.ome.tif').write_bytes(b'')
+    return tmp_path
+
+
+def test_mcmicro_wsi_layout(tmp_path):
+    make_mcmicro_wsi(tmp_path)
+    qc = types.SimpleNamespace(
+        inDir=str(tmp_path), sampleNames={'S1--unmicst_nucleiRing': 'S1'})
+    layout, markers_path = utils.input_check(qc)
+    assert layout == 'mcmicro_WSI'
+    assert markers_path == os.path.join(str(tmp_path), 'S1', 'markers.csv')
+    assert utils.get_filepath(qc, layout, 'S1', 'CSV').endswith(
+        'quantification/S1--unmicst_nucleiRing.csv')
+    assert utils.get_filepath(qc, layout, 'S1', 'TIF').endswith('registration/S1.ome.tif')
+    assert utils.get_filepath(qc, layout, 'S1', 'SEG').endswith('nucleiRingOutlines.ome.tif')
+    assert utils.get_filepath(qc, layout, 'S1', 'MASK').endswith('nucleiRing.ome.tif')
+
+
+def test_mcmicro_outlines_and_masks_are_optional(tmp_path):
+    # s3seg writes outlines for one object only (e.g. nucleiRingOutlines), so
+    # a cellRing key has a table and mask but no outlines
+    make_mcmicro_wsi(tmp_path, masks=('cellRing',))
+    qc = types.SimpleNamespace(
+        inDir=str(tmp_path), sampleNames={'S1--unmicst_cellRing': 'S1'})
+    layout, _ = utils.input_check(qc)
+    assert layout == 'mcmicro_WSI'
+    assert utils.get_filepath(qc, layout, 'S1', 'SEG') is None
+    assert utils.get_filepath(qc, layout, 'S1', 'MASK').endswith('cellRing.ome.tif')
+
+    qc = types.SimpleNamespace(
+        inDir=str(tmp_path), sampleNames={'S1--unmicst_nucleiRing': 'S1'})
+    layout, _ = utils.input_check(qc)
+    assert utils.get_filepath(qc, layout, 'S1', 'MASK') is None
+
+
 # --------------------------------------------------------------------------
 # image reading
 
@@ -270,3 +320,59 @@ def test_config_reports_missing_setting(tmp_path):
     path.write_text('inDir: /tmp\noutDir: /tmp/out\n')
     with pytest.raises(SystemExit, match='sampleMetadata'):
         Config.from_path(path)
+
+
+# --------------------------------------------------------------------------
+# ROI containment
+
+def random_shapes(rng, ih, iw, n):
+    shapes = []
+    for _ in range(n):
+        kind = rng.choice(['polygon', 'rectangle', 'ellipse'])
+        cy, cx = rng.uniform(-0.1 * ih, 1.1 * ih), rng.uniform(-0.1 * iw, 1.1 * iw)
+        ry, rx = rng.uniform(2, 0.4 * ih), rng.uniform(2, 0.4 * iw)
+        if kind == 'polygon':
+            angles = np.sort(rng.uniform(0, 2 * np.pi, rng.integers(3, 9)))
+            verts = np.c_[cy + ry * np.sin(angles), cx + rx * np.cos(angles)]
+        else:
+            verts = np.array([[cy - ry, cx - rx], [cy - ry, cx + rx],
+                              [cy + ry, cx + rx], [cy + ry, cx - rx]])
+            if kind == 'ellipse' and rng.random() < 0.5:
+                # rotated bounding box
+                t = rng.uniform(0, np.pi)
+                rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+                verts = (verts - [cy, cx]) @ rot.T + [cy, cx]
+        shapes.append([str(kind), verts.tolist()])
+    return shapes
+
+
+@pytest.mark.parametrize('seed', range(12))
+def test_shapes_contain_matches_full_mask(seed):
+    rng = np.random.default_rng(seed)
+    ih, iw = int(rng.integers(50, 1500)), int(rng.integers(50, 1500))
+    shapes = random_shapes(rng, ih, iw, rng.integers(1, 6))
+    mask = utils.shapes_to_mask(shapes, (ih, iw))
+
+    # every pixel of the image, so shape boundaries are covered exactly
+    ys, xs = (i.ravel() for i in np.mgrid[0:ih, 0:iw])
+    for max_pixels in (2**26, 20 * iw, 7 * iw + 3, 1):
+        np.testing.assert_array_equal(
+            utils.shapes_contain(shapes, (ih, iw), ys, xs, max_pixels=max_pixels),
+            mask[ys, xs])
+
+
+def test_shapes_contain_edge_cases():
+    square = [['rectangle', [[10, 10], [10, 30], [30, 30], [30, 10]]]]
+    ys, xs = np.array([20, 5, -80]), np.array([20, 5, -80])
+    mask = utils.shapes_to_mask(square, (100, 100))
+    # negative coordinates index from the end, as they do for an array
+    np.testing.assert_array_equal(
+        utils.shapes_contain(square, (100, 100), ys, xs), mask[ys, xs])
+    assert utils.shapes_contain(square, (100, 100), ys, xs).tolist() == [True, False, True]
+    assert not utils.shapes_contain([], (100, 100), ys, xs).any()
+    assert utils.shapes_contain(square, (100, 100), [], []).shape == (0,)
+    # shapes entirely outside of the image select nothing
+    outside = [['rectangle', [[200, 200], [200, 300], [300, 300], [300, 200]]]]
+    assert not utils.shapes_contain(outside, (100, 100), ys, xs).any()
+    with pytest.raises(IndexError):
+        utils.shapes_contain(square, (100, 100), [100], [0])
