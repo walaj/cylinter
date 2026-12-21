@@ -31,15 +31,21 @@
     <p id="selection"></p>
     <button id="skip-clusters">Skip this step</button>
   </section>
+  <section id="groups-section" hidden>
+    <h2>Largest groups without a type</h2>
+    <p>Click one to add it as a cell type.</p>
+    <ul id="groups"></ul>
+  </section>
+  <button id="skip-gating" hidden>Skip this step</button>
   <section id="display">
     <h2>Display</h2>
-    <label class="check"><input type="checkbox" id="show-kept" aria-keyshortcuts="K"> Kept cells <kbd>K</kbd></label>
-    <label class="check"><input type="checkbox" id="show-removed" aria-keyshortcuts="X"> Removed cells <kbd>X</kbd></label>
-    <label class="slide">Point size
+    <label class="check cells"><input type="checkbox" id="show-kept" aria-keyshortcuts="K"> <span id="kept-label">Kept cells</span> <kbd>K</kbd></label>
+    <label class="check cells"><input type="checkbox" id="show-removed" aria-keyshortcuts="X"> <span id="removed-label">Removed cells</span> <kbd>X</kbd></label>
+    <label class="slide cells">Point size
       <input type="range" id="point-size" min="1" max="30" step="0.5"></label>
-    <label class="slide">Point opacity
+    <label class="slide cells">Point opacity
       <input type="range" id="point-opacity" min="0.05" max="1" step="0.05"></label>
-    <hr>
+    <hr class="cells">
     <div id="images"></div>
     <label class="check" id="outlines-row"><input type="checkbox" id="show-outlines" aria-keyshortcuts="O"> Cell outlines <kbd>O</kbd></label>
   </section>
@@ -64,6 +70,7 @@
 
 <footer>
   <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas><canvas id="cluster-chart" aria-hidden="true" hidden></canvas><button id="plot-range" hidden></button></div>
+  <div id="cell-types" hidden></div>
   <div id="regions" hidden>
     <section>
       <h2 id="regions-title">Regions to remove</h2>
@@ -106,6 +113,7 @@
       <button type="button" id="undo" aria-keyshortcuts="Z" title="Z, Ctrl+Z or Cmd+Z">Undo</button>
     </div>
     <button type="submit" id="save" class="primary" aria-keyshortcuts="S">Save cutoffs</button>
+    <button type="button" id="save-rest" aria-keyshortcuts="A" title="Saves this gate for the open sample and for every sample that has none yet" hidden>Save for remaining samples</button>
   </form>
 </footer>
 </body>

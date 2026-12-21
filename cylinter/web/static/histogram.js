@@ -29,12 +29,15 @@ export class Histogram {
     this.dots = null;  // the scatter plot, kept while only cutoffs change
     this.view = null;  // visible range, or null for everything
     this.label = '';
+    this.single = false;  // only the lower cutoff can be moved
+    this.levels = null;  // for pixels: the image's color; cutoffs are black and white level
     new ResizeObserver(() => this.draw()).observe(canvas);
 
     let active = null, pan = null;
     const nearest = e => {
       if (!this.cutoffs) return null;
       const d = this.cutoffs.map(v => Math.abs(this.toPixel(v) - e.offsetX));
+      if (this.single) return d[0] > 14 ? null : 0;
       if (Math.min(...d) > 14) return null;
       // when both overlap, take the one that can move toward the pointer
       if (d[0] === d[1]) return e.offsetX > this.toPixel(this.cutoffs[0]) ? 1 : 0;
@@ -108,8 +111,8 @@ export class Histogram {
   }
 
   bars() {
-    if (!this.view) return this.data;
-    const [from, to] = this.view, n = this.data.counts.length;
+    if (!this.view && this.data.counts.length) return this.data;
+    const [from, to] = this.domain, n = this.data.counts.length || 160;
     const edges = Array.from({ length: n + 1 }, (_, i) => from + (to - from) * i / n);
     const ranks = edges.map(v => this.below(v));
     return { edges, counts: ranks.slice(1).map((v, i) => v - ranks[i]) };
@@ -182,14 +185,16 @@ export class Histogram {
     const right = MARGIN.left + this.plotWidth;
     const dots = this.areas && this.scatter(Math.floor(this.plotWidth), Math.floor(tall));
     const top = dots ? dots.top : counts.reduce((a, b) => Math.max(a, b), 1);
+    // most pixels are background, so their counts need a logarithmic axis
+    const share = n => (this.levels ? Math.log1p(n) / Math.log1p(top) : n / top);
 
     c.fillStyle = COLORS.text;
     c.strokeStyle = COLORS.line;
     c.textAlign = 'right';
     c.textBaseline = 'middle';
-    for (const t of ticks(0, top, 4)) {
-      const y = base - t / top * tall;
-      c.fillText(t.toLocaleString(), MARGIN.left - 8, y);
+    for (const t of this.levels ? [10, 1, 0.1, 0.01].map(p => p / 100 * this.valid).filter(n => n <= top && n >= 1) : ticks(0, top, 4)) {
+      const y = base - share(t) * tall;
+      c.fillText(this.levels ? `${+(100 * t / this.valid).toPrecision(1)}%` : t.toLocaleString(), MARGIN.left - 8, y);
       c.beginPath(); c.moveTo(MARGIN.left, y); c.lineTo(right, y); c.stroke();
     }
     c.textAlign = 'center';
@@ -198,12 +203,12 @@ export class Histogram {
 
     const bars = color => counts.forEach((n, i) => {
       if (!n) return;
-      const x = this.toPixel(edges[i]), h = n / top * tall;
+      const x = this.toPixel(edges[i]), h = share(n) * tall;
       c.fillStyle = color((edges[i] + edges[i + 1]) / 2);
       c.fillRect(x, base - h, this.toPixel(edges[i + 1]) - x + 0.4, h);
     });
     const [low, high] = this.range;
-    const all = !this.cutoffs || (!dots && this.cutoffs[0] === this.cutoffs[1]);
+    const all = !this.cutoffs || this.levels || (!dots && this.cutoffs[0] === this.cutoffs[1]);
     if (dots) {
       const [a, b] = this.cutoffs ? this.cutoffs.map(v => this.toPixel(v)) : [0, width];
       const part = (image, from, to) => {
@@ -229,7 +234,13 @@ export class Histogram {
       c.beginPath(); c.rect(a, 0, b - a, height); c.clip();
       c.clearRect(a, 0, b - a, base);
     }
-    bars(v => viridis((v - low) / (high - low)));
+    if (this.levels && this.cutoffs) {
+      const [black, white] = this.cutoffs;
+      bars(v => {
+        const t = Math.min(Math.max((v - black) / (white - black), 0), 1);
+        return `rgb(${this.levels.map(k => 14 + (k * 255 - 14) * t)})`;
+      });
+    } else bars(v => viridis((v - low) / (high - low)));
     c.restore();
 
     if (this.gmm) {
@@ -248,7 +259,8 @@ export class Histogram {
     }
     if (this.view) {
       const left = this.below(this.view[0]), more = this.valid - this.below(this.view[1]);
-      const cellsText = n => `${n.toLocaleString()} cell${n > 1 ? 's' : ''}`;
+      const cellsText = n => (this.levels ? `${(100 * n / this.valid).toPrecision(2)}% of pixels`
+        : `${n.toLocaleString()} cell${n > 1 ? 's' : ''}`);
       c.fillStyle = COLORS.text;
       c.textAlign = 'left';
       if (left) c.fillText(`◂ ${cellsText(left)} further left`, MARGIN.left + 4, base + 29);
@@ -258,12 +270,15 @@ export class Histogram {
     this.onView?.();
     if (this.cutoffs) {
       this.cutoffs.forEach((v, i) => {
+        if (i && this.single) return;
         // typed cutoffs may lie outside the plot
         const x = Math.min(Math.max(this.toPixel(v), MARGIN.left), right);
-        c.fillStyle = c.strokeStyle = i ? COLORS.upper : COLORS.lower;
+        c.fillStyle = c.strokeStyle = this.levels ? (i ? '#fff' : '#000') : i ? COLORS.upper : COLORS.lower;
         c.lineWidth = 2;
         c.beginPath(); c.moveTo(x, 12); c.lineTo(x, base); c.stroke();
+        if (this.levels) c.strokeStyle = '#fff';
         c.beginPath(); c.arc(x, 12, 7, 0, 7); c.fill();
+        if (this.levels) c.stroke();
       });
     }
   }

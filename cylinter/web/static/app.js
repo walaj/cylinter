@@ -1,3 +1,4 @@
+import { CellTypes, OTHER, typeColor } from './celltypes.js';
 import { Clusters } from './clusters.js';
 import { Histogram, LOW } from './histogram.js';
 import { Regions } from './regions.js';
@@ -9,9 +10,10 @@ const url = (...parts) => '/api/' + parts.map(encodeURIComponent).join('/');
 
 let state = null;          // server state: steps, samples, saved choices
 let step = null, sample = null;
-let item = null;           // what is being reviewed: the sample, or for outliers a marker
+let item = null;           // what is being reviewed: the sample, or a marker or channel
 let cells = null;          // { values, valid } of the open sample
-let chosen = null;         // [lower, upper] as saved: values, or percentiles for outliers
+let chosen = null;         // [lower, upper] as saved: values, or percentiles for outliers;
+                           // [gate] for gates, and the list of cell types
 let suggested = null;
 let loading = 0;           // identifies the newest open() call
 const drafts = new Map();  // unsaved cutoffs, by step and item
@@ -24,6 +26,7 @@ const viewer = new Viewer($('view'), {
 const histogram = new Histogram($('histogram'), {
   onStart: () => remember(),
   onChange: cutoffs => {
+    if (onGate()) { setCutoffs([+cutoffs[0].toFixed(4)]); return; }
     if (!byPercentile()) { setCutoffs(cutoffs); return; }
     // only the handle that moved is converted, so the other keeps its value
     setCutoffs(chosen.map((p, i) => (cutoffs[i] === histogram.cutoffs[i] ? p : toPercentile(cutoffs[i], i))));
@@ -38,10 +41,12 @@ const regions = new Regions(viewer, $('overlay'), {
 // offer the view that is not on display
 histogram.onView = () => {
   $('plot-range').hidden = false;
-  $('plot-range').textContent = histogram.view ? 'Show all cells' : 'Zoom to main peak';
+  $('plot-range').textContent = histogram.levels ? (histogram.view ? 'Show full range' : 'Zoom to levels')
+    : histogram.view ? 'Show all cells' : 'Zoom to main peak';
 };
 $('plot-range').onclick = () => {
-  if (histogram.view) histogram.setView(histogram.full); else histogram.focus(true);
+  if (histogram.levels && !histogram.view) zoomToLevels();
+  else if (histogram.view) histogram.setView(histogram.full); else histogram.focus(true);
 };
 
 async function request(path, options) {
@@ -80,15 +85,36 @@ const itemInfo = () => stepInfo()?.items.find(s => s.name === item);
 const onRegions = () => stepInfo()?.kind === 'regions';
 const onClusters = () => stepInfo()?.kind === 'clusters';
 const byPercentile = () => stepInfo()?.kind === 'percentiles';
+const onContrast = () => stepInfo()?.kind === 'contrast';
+const CELL_TYPES = 'Cell types';  // the item after the markers in the gating step
+const gatingOn = () => stepInfo()?.kind === 'gates' && stepInfo().gating?.on;
+const onTypes = () => gatingOn() && item === CELL_TYPES;
+const onGate = () => gatingOn() && item !== CELL_TYPES;
+// steps that review markers or channels, on any sample
+const perMarker = () => byPercentile() || onContrast() || gatingOn();
 const draftKey = (name, inStep = step) => JSON.stringify([inStep, name]);
 const running = () => state.job?.status === 'running';
 
+const same = (a, b) => Array.isArray(a) && Array.isArray(b) && JSON.stringify(a) === JSON.stringify(b);
+// each sample has its own gate, so its drafts are kept apart
+const draftName = (name = item, inSample = sample) => (gatingOn() && name !== CELL_TYPES ? JSON.stringify([name, inSample]) : name);
+const savedChoice = () => {
+  const saved = itemInfo().cutoffs;
+  if (onTypes()) return cellTypes.tidy(saved);
+  return onGate() ? (saved[sample] === null ? null : [saved[sample]]) : saved;
+};
+
 function isEdited(s, inStep = step) {
+  if (gatingOn() && s.name !== CELL_TYPES) {
+    return Object.entries(s.cutoffs).some(([name, gate]) => {
+      const draft = drafts.get(draftKey(draftName(s.name, name)));
+      return !!draft && draft[0] !== gate;
+    });
+  }
   const draft = drafts.get(draftKey(s.name, inStep));
   return s.edited ||
-    (!!draft && !same(draft, s.cutoffs));
+    (!!draft && !same(draft, onTypes() || s.name === CELL_TYPES ? cellTypes.tidy(s.cutoffs) : s.cutoffs));
 }
-const same = (a, b) => Array.isArray(a) && Array.isArray(b) && a.every((v, i) => v === b[i]);
 const isFinished = s => s.saved && !isEdited(s);
 
 function renderNavigation() {
@@ -101,7 +127,9 @@ function renderNavigation() {
     return button;
   }));
 
-  $('items-title').textContent = byPercentile() ? 'Markers, in order' : 'Samples';
+  const off = stepInfo()?.kind === 'gates' && !gatingOn();
+  $('items').closest('section').hidden = off;
+  $('items-title').textContent = byPercentile() ? 'Markers, in order' : onContrast() ? 'Channels' : gatingOn() ? 'Markers' : 'Samples';
   // the cluster check has one set of choices, but any sample can be looked at
   const items = onClusters() ? stepInfo().samples.map(name => ({ name })) : stepInfo()?.items || [];
   $('items').replaceChildren(...items.map(s => {
@@ -110,9 +138,12 @@ function renderNavigation() {
       if (s.name === sample) button.setAttribute('aria-current', 'true');
       return element('li', {}, button);
     }
-    const note = isEdited(s) ? 'Not saved' : !s.saved ? 'To review' : s.recheck ? 'Check again' : 'Saved';
+    const gates = gatingOn() && s.name !== CELL_TYPES ? Object.values(s.cutoffs) : [];
+    const gated = gates.filter(g => g !== null).length;
+    const note = isEdited(s) ? 'Not saved' : gated && gated < gates.length ? `${gated} of ${gates.length}`
+      : !s.saved ? 'To review' : s.recheck ? 'Check again' : 'Saved';
     const button = element('button', {
-      onclick: () => open(step, s.name, byPercentile() ? sample : s.name),
+      onclick: () => open(step, s.name, sampleFor(s)),
       title: s.recheck ? 'Cutoffs of an earlier marker changed since this one was saved, so it now sees different cells.' : s.name,
     }, element('span', { textContent: s.name }),
     element('small', { textContent: note, className: note === 'Saved' ? '' : 'todo' }));
@@ -131,26 +162,43 @@ function renderActions() {
   $('apply').classList.toggle('primary', info?.status !== 'done');
   $('apply').title = left ? `${left} still to save` : '';
   if (info?.clustering && !info.clustering.on && !applying) $('apply').textContent = 'Skip cluster check';
-  $('save').textContent = onRegions() ? 'Save regions' : onClusters() ? 'Save settings' : 'Save cutoffs';
+  if (info?.gating && !info.gating.on && !applying) $('apply').textContent = 'Skip gating';
+  $('save').textContent = onRegions() ? 'Save regions' : onClusters() ? 'Save settings'
+    : onContrast() ? 'Save levels' : onTypes() ? 'Save cell types' : onGate() ? 'Save gate' : 'Save cutoffs';
   $('save').disabled = busy || !cells || !(onRegions() ? selection : chosen);
+  const ungated = onGate() ? Object.entries(itemInfo().cutoffs).filter(([name, gate]) => gate === null && name !== sample).length : 0;
+  $('save-rest').hidden = !ungated;
+  $('save-rest').disabled = $('save').disabled;
+  $('save-rest').textContent = `Save for ${ungated} more sample${ungated > 1 ? 's' : ''} too`;
   $('undo').disabled = busy || !(onRegions() ? selection?.canUndo : undo.length);
   $('suggest').disabled = !cells || !suggested;
-  $('suggest').textContent = byPercentile() ? 'Keep all' : onClusters() ? 'Reset' : 'Use suggested';
-  $('suggest').title = onClusters() ? 'Go back to the starting settings' : byPercentile() ? '' : 'Use the cutoffs suggested by the mixture model';
+  $('suggest').textContent = byPercentile() ? 'Keep all' : onClusters() ? 'Reset' : onContrast() ? 'Automatic' : 'Use suggested';
+  $('suggest').title = onClusters() ? 'Go back to the starting settings' : byPercentile() ? '' : onContrast() ? 'Fit the levels to this sample' : 'Use what the mixture model suggests';
   for (const [id, name] of [['lower', 'Lower'], ['upper', 'Upper']]) {
     $(id).previousElementSibling.textContent = onClusters()
-      ? (id === 'lower' ? 'Keep above, %' : 'Remove below, %') : `${name} ${byPercentile() ? 'percentile' : 'cutoff'}`;
+      ? (id === 'lower' ? 'Keep above, %' : 'Remove below, %') : onContrast() ? (id === 'lower' ? 'Black level' : 'White level') : onGate() ? 'Gate' : `${name} ${byPercentile() ? 'percentile' : 'cutoff'}`;
   }
   $('lower').disabled = $('upper').disabled = !cells;
   $('cluster-size').disabled = !chosen;
   if (onRegions()) renderRegions();
 }
 
+// the sample on which to look at a marker or channel first
+function sampleFor(s, inStep = step) {
+  const { kind, samples } = stepInfo(inStep);
+  if (!['percentiles', 'clusters', 'contrast', 'gates'].includes(kind)) return s.name;
+  if (kind === 'contrast') return s.sample;
+  const ungated = kind === 'gates' && s.name !== CELL_TYPES && stepInfo(inStep).gating.on &&
+    samples.find(name => s.cutoffs[name] === null);
+  return ungated || (samples.includes(sample) ? sample : samples[0]);
+}
+
 function openStep(name) {
   const { items, samples, kind } = stepInfo(name);
   const firstOpen = (items.find(s => !s.saved) || items[0])?.name || null;
-  if (kind === 'percentiles' || kind === 'clusters') {
-    open(name, name === step ? item : firstOpen, samples.includes(sample) ? sample : samples[0]);
+  if (['percentiles', 'clusters', 'contrast', 'gates'].includes(kind)) {
+    const next = items.find(s => s.name === (name === step ? item : firstOpen)) || items[0];
+    open(name, next?.name || null, next ? sampleFor(next, name) : samples[0]);
     return;
   }
   const stay = name !== step && items.every(s => s.saved) && items.some(s => s.name === sample);
@@ -162,12 +210,16 @@ async function open(newStep, newItem, newSample) {
   const token = ++loading, current = () => token === loading;
   const newImage = sample !== newSample || !viewer.image, newLayers = newImage || step !== newStep;
   const newItemOpened = step !== newStep || item !== newItem;
+  const carried = newItemOpened ? null : chosen;  // levels stay when only the sample changes
   [step, item, sample] = [newStep, newItem, newSample];
-  cells = chosen = suggested = selection = histogram.data = histogram.gmm = histogram.cutoffs = histogram.areas = null;
-  if (newItemOpened) undo = [];
-  const pruning = byPercentile();
-  $('facets-section').hidden = !pruning;
-  if (pruning && item) marker = item;
+  cells = chosen = suggested = selection = histogram.data = histogram.gmm = histogram.cutoffs = histogram.areas = histogram.levels = null;
+  if (newItemOpened || onGate()) undo = [];
+  const pruning = byPercentile(), gate = onGate(), contrast = onContrast(), types = onTypes();
+  const off = stepInfo().kind === 'gates' && !gatingOn();
+  histogram.single = gate;
+  $('facets-section').hidden = !perMarker();
+  if (item && (pruning || gate || contrast)) marker = state.markers.includes(item) ? item : '';
+  if (types) marker = '';
   const drawing = onRegions();
   const clustering = onClusters();
   for (const id of ['cluster-chart', 'cluster-size-row']) $(id).hidden = !clustering;
@@ -175,8 +227,13 @@ async function open(newStep, newItem, newSample) {
   $('histogram').hidden = clustering;
   document.body.classList.remove('clusters', 'setup');
   document.body.classList.toggle('regions', drawing);
+  document.body.classList.toggle('contrast', contrast);
+  document.body.classList.toggle('gates', gate);
+  document.body.classList.toggle('types', types);
+  $('cell-types').hidden = $('groups-section').hidden = !types;
+  $('skip-gating').hidden = !gatingOn();
   $('regions').hidden = !drawing;
-  $('plot').hidden = drawing;
+  $('plot').hidden = drawing || types;
   $('plot-range').hidden = true;
   regions.reset();
   regions.active = drawing;
@@ -188,7 +245,7 @@ async function open(newStep, newItem, newSample) {
   clusters.here = null;
   histogram.draw();
   $('lower').value = $('upper').value = '';
-  $('counts').textContent = item && sample ? 'Loading cells…' : pruning ? 'There are no markers to prune, so this step keeps every cell.' : 'No samples are listed in samplesForROISelection, so this step keeps every cell.';
+  $('counts').textContent = item && sample ? (contrast ? 'Loading image…' : 'Loading cells…') : pruning ? 'There are no markers to prune, so this step keeps every cell.' : 'No samples are listed in samplesForROISelection, so this step keeps every cell.';
   renderNavigation();
   if (newImage) { viewer.setImage(sample, null); $('scale-bar').hidden = true; }
   if (!item || !sample) { viewer.layers = []; $('images').replaceChildren(); return; }
@@ -200,8 +257,16 @@ async function open(newStep, newItem, newSample) {
       viewer.setImage(sample, loaded);
     }
     showImageControls(newImage);
+    showCounterstain();
   })();
-  if (pruning && !newLayers) showMarker(item);
+  if (!newLayers && (pruning || gate || contrast || types)) { showMarker(marker); showCounterstain(); }
+  if (off || contrast || types) {
+    const work = off ? showGatingSetup() : contrast ? openContrast(image, carried, token) : openTypes(token);
+    for (const result of await Promise.allSettled([image, work])) {
+      if (result.status === 'rejected' && current()) { fail(result.reason); break; }
+    }
+    return;
+  }
   if (clustering) {
     for (const result of await Promise.allSettled([image, openClusters(token)])) {
       if (result.status === 'rejected' && current()) { fail(result.reason); break; }
@@ -210,12 +275,13 @@ async function open(newStep, newItem, newSample) {
   }
 
   const data = Promise.all([
-    request(pruning ? url('outliers', item, sample) : url('cells', step, sample)).then(r => r.arrayBuffer()),
-    drawing || pruning ? null : getJSON('histogram', step, sample),
+    request(pruning ? url('outliers', item, sample) : gate ? url('gates', 'cells', item, sample) : url('cells', step, sample)).then(r => r.arrayBuffer()),
+    drawing || pruning || gate ? null : getJSON('histogram', step, sample),
   ]).then(([buffer, bars]) => {
     if (!current()) return;
-    const n = buffer.byteLength / (pruning ? 20 : 16);
-    const values = new Float64Array(buffer, 0, n), xy = new Float32Array(buffer, n * 8, n * 2);
+    const head = gate ? 8 : 0;  // the suggested gate
+    const n = (buffer.byteLength - head) / (pruning || gate ? 20 : 16);
+    const values = new Float64Array(buffer, head, n), xy = new Float32Array(buffer, head + n * 8, n * 2);
     if (drawing) {
       cells = { values, valid: n };
       viewer.setPoints(xy, values, n, [-1, 1]);  // one color: values are all 0
@@ -223,25 +289,32 @@ async function open(newStep, newItem, newSample) {
     }
     let valid = n;
     while (valid && Number.isNaN(values[valid - 1])) valid--;
-    if (pruning) bars = { counts: [], edges: valid ? [values[0], values[valid - 1]] : [0, 1] };
+    if (pruning || gate) bars = { counts: [], edges: valid ? [values[0], values[valid - 1]] : [0, 1] };
     const at = q => values[Math.min(Math.floor(q * valid), valid - 1)];
     // extreme cells would otherwise leave all others the same color
     const spread = 2.5 * (at(0.75) - at(0.25));
     let range = [Math.max(at(0.01), bars.edges[0], at(0.25) - spread), Math.min(at(0.99), at(0.75) + spread)];
     if (!(range[1] > range[0])) range = [bars.edges[0], bars.edges[bars.edges.length - 1]];
     cells = { values, valid };
-    viewer.setPoints(xy, values, valid, range, pruning ? LOW : undefined);
+    if (gate) range = [-2, -1];  // all positive cells get the last color, yellow: the marker is green
+    // cells without a value are negative, but have no place on the axis
+    if (gate) viewer.setPoints(xy.subarray(0, valid * 2), values.subarray(0, valid), valid, range, LOW);
+    else viewer.setPoints(xy, values, valid, range, pruning ? LOW : undefined);
     Object.assign(histogram, { data: bars, values, valid, range, view: null, label: stepInfo().axis });
     if (pruning) {  // start from keeping everything, and with every outlier in view
       suggested = [0, 100];
       Object.assign(histogram, { areas: new Float32Array(buffer, n * 16, n), label: `log10 ${item} intensity, against cell area` });
     }
-    setCutoffs(drafts.get(draftKey(item)) || itemInfo().cutoffs || suggested, false);
-    if (!pruning) histogram.focus();
+    if (gate) {
+      suggested = [new Float64Array(buffer, 0, 1)[0]];
+      Object.assign(histogram, { areas: new Float32Array(buffer, head + n * 16, n), label: `${item} intensity (0 to 1), against cell area` });
+    }
+    setCutoffs(drafts.get(draftKey(draftName())) || savedChoice() || suggested, false);
+    if (!pruning && !gate) histogram.focus();
   });
 
   // the mixture model can take a while on big samples; nothing waits for it
-  const model = drawing ? data.then(() => current() && showSelection()) : pruning ? loadFacets() :
+  const model = drawing ? data.then(() => current() && showSelection()) : pruning || gate ? loadFacets() :
     Promise.all([getJSON('gmm', step, sample), data]).then(([fit]) => {
       if (!current()) return;
       suggested = fit.cutoffs;
@@ -296,12 +369,19 @@ function toPercentile(value, side) {
 
 function setCutoffs(cutoffs, isEdit = true) {
   if (onClusters()) { setClusters(cutoffs, isEdit); return; }
+  if (onContrast()) { setLevels(cutoffs, isEdit); return; }
+  if (onTypes()) { setTypes(cutoffs, isEdit); return; }
   chosen = cutoffs;
   if (isEdit) {
-    if (cutoffs) drafts.set(draftKey(item), cutoffs); else drafts.delete(draftKey(item));
+    if (cutoffs) drafts.set(draftKey(draftName()), cutoffs); else drafts.delete(draftKey(draftName()));
   }
   const saved = cutoffs, pruning = byPercentile();
   if (pruning && cutoffs) cutoffs = cutoffs.map(fromPercentile);
+  if (onGate()) {
+    showGate(cutoffs[0]);
+    if (isEdit) renderNavigation(); else renderActions();
+    return;
+  }
   histogram.cutoffs = cutoffs;
   let first = 0, last = cells.valid;
   // same rule as the pipeline: equal cutoffs mean "keep everything"
@@ -347,7 +427,9 @@ for (const [index, id] of ['lower', 'upper'].entries()) {
       return;
     }
     if (Number.isFinite(value)) next[index] = value;
-    const problem = byPercentile()
+    const problem = onGate() ? false
+      : onContrast() ? next[0] >= next[1] && 'The black level must be below the white level.'
+      : byPercentile()
       ? !(next[0] >= 0 && next[0] < next[1] && next[1] <= 100) && 'Percentiles must be between 0 and 100, and the lower one must be below the upper one.'
       : next[0] > next[1] && 'The lower cutoff must not exceed the upper cutoff.';
     if (problem) {
@@ -394,6 +476,7 @@ addEventListener('change', e => { if (e.target.matches('select') && lastInput ==
 addEventListener('keydown', e => {
   // a held key must not save one sample after another
   if (e.defaultPrevented || e.repeat || e.metaKey || e.ctrlKey || e.altKey || pointerDown || !state) return;
+  if (e.target.matches('input[type=text]')) return;  // a name is being typed
   const field = e.target.closest('select, input[type=number], input[type=range]');
   const letter = /^[a-z1-9]$/i.test(e.key);
   if (field && (field.matches('select') || !/^[a-z]$/i.test(e.key))) return;  // digits and arrows belong to the field
@@ -408,11 +491,11 @@ addEventListener('keydown', e => {
     const next = names[names.indexOf(onClusters() ? sample : item) + (e.key === 'ArrowUp' ? -1 : 1)];
     if (next) {
       act = () => {
-        open(step, onClusters() ? item : next, byPercentile() ? sample : next);
+        open(step, onClusters() ? item : next, onClusters() ? next : sampleFor(stepInfo().items.find(s => s.name === next)));
         document.querySelector('#items [aria-current]')?.scrollIntoView({ block: 'nearest' });
       };
     }
-  } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && byPercentile()) {
+  } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && perMarker()) {
     const { samples } = stepInfo();
     const next = samples[samples.indexOf(sample) + (e.key === 'ArrowLeft' ? -1 : 1)];
     if (next) act = () => open(step, item, next);
@@ -424,11 +507,13 @@ addEventListener('keydown', e => {
   else act();
 });
 
-$('cutoffs').addEventListener('submit', async e => {
-  e.preventDefault();
+$('save-rest').onclick = () => save(true);
+$('cutoffs').addEventListener('submit', e => { e.preventDefault(); save(); });
+
+async function save(rest = false) {
   document.activeElement.blur();  // commit a number still being typed
   if ($('save').disabled) return;
-  const [savedStep, savedItem, cutoffs] = [step, item, chosen];
+  const [savedStep, savedItem, savedSample, cutoffs] = [step, item, sample, chosen];
   $('save').disabled = true;
   try {
     if (onRegions()) {
@@ -437,23 +522,249 @@ $('cutoffs').addEventListener('submit', async e => {
     } else if (onClusters()) {
       state = await post(['clusters', 'settings'], { size: cutoffs[0], clean: cutoffs[1], noisy: cutoffs[2] });
       if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
+    } else if (onContrast()) {
+      state = await post(['contrast', savedItem], { lower: cutoffs[0], upper: cutoffs[1] });
+      if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
+    } else if (onTypes()) {
+      state = await post(['gates', 'classes'], { classes: cutoffs });
+      if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
+    } else if (onGate()) {
+      const key = name => draftKey(JSON.stringify([savedItem, name]), savedStep);
+      const before = itemInfo().cutoffs;
+      state = await post(['gates', 'save', savedItem, savedSample], { gate: cutoffs[0], rest });
+      if (same(drafts.get(key(savedSample)), cutoffs)) drafts.delete(key(savedSample));
+      if (rest) for (const name in before) if (before[name] === null) drafts.delete(key(name));
     } else {
       state = await post(['cutoffs', savedStep, savedItem], { lower: cutoffs[0], upper: cutoffs[1] });
       const key = draftKey(savedItem, savedStep), draft = drafts.get(key);
       if (same(draft, cutoffs)) drafts.delete(key);
     }
-    say(savedStep === 'metaQC' ? 'Saved.' : `Saved ${savedItem}.`);
+    say(savedStep === 'metaQC' ? 'Saved.' : `Saved ${savedItem}${savedStep === 'gating' && savedItem !== CELL_TYPES && !rest ? ` in ${savedSample}` : ''}.`);
     renderNavigation();
-    if (step !== savedStep || item !== savedItem) return;
+    if (step !== savedStep || item !== savedItem || sample !== savedSample) return;
     const { items } = stepInfo(), here = items.findIndex(s => s.name === item);
+    const toGate = onGate() && Object.keys(itemInfo().cutoffs).filter(name => itemInfo().cutoffs[name] === null);
+    if (toGate?.length) {  // the next sample of the same marker
+      const { samples } = stepInfo();
+      open(step, item, toGate.find(name => samples.indexOf(name) > samples.indexOf(sample)) || toGate[0]);
+      return;
+    }
     const next = [...items.slice(here + 1), ...items.slice(0, here)].find(s => !isFinished(s));
-    if (next) open(step, next.name, byPercentile() ? sample : next.name);
+    if (next) open(step, next.name, sampleFor(next));
     else if (stepInfo().status !== 'done') say(`Everything is saved. ${$('apply').textContent} to continue.`);
   } catch (error) {
     fail(error);
     renderActions();
   }
-});
+}
+
+// ----------------------------------------------------------------- contrast
+
+let scaling = [0, 1];     // offset and factor from the image's units to those of its tiles
+let thumbnails = null;    // { item, samples: [{ name, canvas, pixels, ... }] }
+let withCounterstain = false;  // also show it below a marker that is being judged
+const itemLayer = () => viewer.layers.find(l => l.name === `channel:${item}`);
+
+// markers are easier to judge without the counterstain on top
+function showCounterstain() {
+  const base = viewer.layers[0];
+  if (onTypes()) base?.show?.(true);
+  if ((onContrast() || onGate()) && base?.show) base.show(item === base.label || withCounterstain);
+}
+
+async function openContrast(image, carried, token) {
+  if (thumbnails?.item !== item) loadThumbnails().catch(fail);
+  else markSample();
+  const [buffer] = await Promise.all([request(url('contrast', 'pixels', item, sample)).then(r => r.arrayBuffer()), image]);
+  if (token !== loading) return;
+  const [low, high, offset, factor] = new Float64Array(buffer, 0, 4), values = new Float64Array(buffer, 32);
+  scaling = [offset, factor];
+  cells = { values, valid: values.length };
+  Object.assign(histogram, {
+    data: { counts: [], edges: [values[0], values[values.length - 1]] }, values, valid: values.length,
+    range: [0, 1], view: null, levels: itemLayer().color, label: `${item} brightness of pixels in ${sample}`,
+  });
+  suggested = tidyLevels([low, high]);
+  setLevels(drafts.get(draftKey(item)) || itemInfo().cutoffs || carried || suggested, false);
+  zoomToLevels();
+}
+
+function zoomToLevels() {
+  const [from, to] = histogram.full, end = Math.max(chosen[1], suggested[1]) * 1.15;
+  histogram.setView([from, Math.min(end, to)]);
+}
+
+const tidyLevels = ([low, high]) => (scaling[1] === 1
+  ? [Math.round(low), Math.max(Math.round(high), Math.round(low) + 1)] : [low, high > low ? high : low + 1 / scaling[1]]);
+
+function setLevels(levels, isEdit) {
+  chosen = tidyLevels(levels);
+  if (isEdit) drafts.set(draftKey(item), chosen);
+  histogram.cutoffs = chosen;
+  histogram.draw();
+  const layer = itemLayer();
+  if (layer) {
+    layer.contrast = chosen.map(v => (v - scaling[0]) * scaling[1]);
+    layer.showLevels?.();
+    for (const row of layer.rows || []) row.hidden = true;  // the plot has these controls
+    viewer.draw();
+  }
+  chosen.forEach((v, i) => { const input = $(i ? 'upper' : 'lower'); if (document.activeElement !== input) input.value = +v.toPrecision(6); });
+  const share = n => `${+(100 * n / (cells.valid || 1)).toPrecision(2)}%`;
+  $('counts').replaceChildren(`${share(cells.valid - countBelow(chosen[1], false))} of pixels fully bright`,
+    element('small', { textContent: `${share(countBelow(chosen[0], true))} fully black in ${sample}` }));
+  drawThumbnails();
+  if (isEdit) renderNavigation(); else renderActions();
+}
+
+async function loadThumbnails() {
+  const mine = thumbnails = { item, samples: [] };
+  $('facets').replaceChildren(...stepInfo().samples.map(name => {
+    const canvas = element('canvas', { className: 'thumbnail', width: 1, height: 1 });
+    mine.samples.push({ name, canvas });
+    return element('button', { onclick: () => open(step, item, name) }, name, canvas);
+  }));
+  markSample();
+  await Promise.all(mine.samples.map(async plot => {
+    const buffer = await (await request(url('contrast', 'thumbnail', mine.item, plot.name))).arrayBuffer();
+    const [height, width, offset, factor] = new Float64Array(buffer, 0, 4);
+    Object.assign(plot, { offset, factor, pixels: new Uint16Array(buffer, 32) });
+    Object.assign(plot.canvas, { width, height });
+    if (thumbnails === mine) drawThumbnails([plot]);
+  }));
+}
+
+function markSample() {
+  for (const button of $('facets').children) button.toggleAttribute('aria-current', button.firstChild.textContent === sample);
+}
+
+function drawThumbnails(plots = thumbnails?.samples || []) {
+  if (!onContrast() || !chosen || thumbnails?.item !== item) return;
+  const color = (item === viewer.layers[0]?.label ? [1, 1, 1] : [0.2, 1, 0.3]).map(v => v * 255);
+  for (const { canvas, pixels, offset, factor } of plots) {
+    if (!pixels) continue;
+    const [low, high] = chosen.map(v => (v - offset) * factor);
+    const image = new ImageData(canvas.width, canvas.height), { data } = image;
+    for (let i = 0; i < pixels.length; i++) {
+      const v = Math.min(Math.max((pixels[i] - low) / (high - low), 0), 1);
+      data[i * 4] = color[0] * v; data[i * 4 + 1] = color[1] * v; data[i * 4 + 2] = color[2] * v; data[i * 4 + 3] = 255;
+    }
+    canvas.getContext('2d').putImageData(image, 0, 0);
+  }
+}
+
+// ------------------------------------------------------------------- gating
+
+function showGate(gate) {
+  histogram.cutoffs = [gate, Infinity];
+  const first = countBelow(gate, true);  // positive cells are above the gate, not at it
+  viewer.setKept(first, cells.valid);
+  histogram.draw();
+  if (document.activeElement !== $('lower')) $('lower').value = +gate.toFixed(4);
+  const total = cells.values.length, positive = cells.valid - first;
+  $('counts').replaceChildren(`${number(positive)} of ${number(total)} cells positive`,
+    element('small', { textContent: `${(100 * positive / (total || 1)).toFixed(1)}% in ${sample}` }));
+  drawFacets();
+}
+
+const cellTypes = new CellTypes($('cell-types'), { onChange: types => { say(); remember(); setCutoffs(types); } });
+let patterns = null;  // number of the marker pattern of each cell on display
+let typeRequest = 0;
+
+async function openTypes(token) {
+  thumbnails = facets = null;
+  $('facets').replaceChildren(...stepInfo().samples.map(name =>
+    element('button', { onclick: () => open(step, item, name) }, name)));
+  markSample();
+  cellTypes.markers = state.markers;
+  cellTypes.preview = null;
+  $('groups').replaceChildren();
+  patterns = null;
+  const { gating, items } = stepInfo();
+  if (items.some(s => s.name !== CELL_TYPES && !s.saved)) {
+    $('cell-types').replaceChildren(element('p', { textContent: 'Save a gate for every marker and sample first. Cell types are made of positive and negative markers.' }));
+    $('counts').textContent = '';
+    return;
+  }
+  if (gating.problem && !drafts.has(draftKey(item))) fail(new Error(gating.problem));
+  const buffer = await (await request(url('gates', 'patterns', sample))).arrayBuffer();
+  if (token !== loading) return;
+  const n = buffer.byteLength / 12;
+  patterns = new Uint32Array(buffer, 0, n);
+  viewer.setPoints(new Float32Array(buffer, n * 4, n * 2), new Float64Array(n), n, [0, 1]);
+  cells = { values: [], valid: 0 };
+  await setTypes(drafts.get(draftKey(item)) || savedChoice(), false);
+}
+
+async function setTypes(types, isEdit) {
+  chosen = types;
+  if (isEdit) drafts.set(draftKey(item), types);
+  cellTypes.show(types);
+  if (isEdit) renderNavigation(); else renderActions();
+  const mine = ++typeRequest, token = loading;
+  // a type without any mark would claim every cell
+  const used = types.map((type, i) => i).filter(i => types[i].definition.length || types[i].subsets.length);
+  let preview;
+  try {
+    preview = await post(['gates', 'preview'], { classes: used.map(i => types[i]) });
+  } catch (error) {
+    if (mine === typeRequest && token === loading) fail(error);
+    return;
+  }
+  if (mine !== typeRequest || token !== loading) return;
+  for (const type of preview.types) type.base = used[type.base];
+  cellTypes.setPreview(preview);
+  paintTypes();
+  const typed = preview.cells - preview.unclassified, clash = preview.conflicts[0];
+  $('counts').replaceChildren(`${(100 * typed / (preview.cells || 1)).toFixed(1)}% of cells have a type`,
+    clash ? element('small', { className: 'error', textContent: `${number(clash.cells)} cells fit both ${clash.first} and ${clash.second}. Make them differ in a marker.` })
+      : element('small', { textContent: `${number(preview.unclassified)} of ${number(preview.cells)} do not` }));
+  $('groups').replaceChildren(...preview.largest.map(group => element('li', {}, element('button', {
+    title: 'Add a cell type with this pattern', onclick: () => cellTypes.add(group.positive),
+  }, element('span', { textContent: group.positive.map(m => `${m}+`).join(' ') || 'All negative' }),
+  element('small', { textContent: `${(100 * group.cells / preview.cells).toFixed(1)}%` })))));
+}
+
+function paintTypes() {
+  const { preview } = cellTypes;
+  if (!onTypes() || !patterns || !preview) return;
+  const colors = new Uint8Array(patterns.length * 4), shown = new Uint8Array(patterns.length);
+  for (let i = 0; i < patterns.length; i++) {
+    const type = preview.patterns[patterns[i]];
+    colors.set(type < 0 ? OTHER : typeColor(preview.types[type].base), i * 4);
+    shown[i] = type < 0 ? viewer.style.removed : viewer.style.kept;
+  }
+  viewer.setColors(colors);
+  viewer.setPicked(shown, true);
+}
+
+function showGatingSetup() {
+  const { inConfig } = stepInfo().gating;
+  $('counts').textContent = '';
+  showSetup(['Give cells a type',
+    'This optional step sets a gate for every marker: cells above it are positive. Cell types are then combinations of positive and negative markers.',
+    inConfig ? 'You chose to skip it.' : 'It is turned off in your config file (gating). Turning it on here does not change that file.'],
+  setupButton('Turn on', async () => {
+    try {
+      state = await post(['gates', 'switch'], { on: true });
+      openStep(step);
+    } catch (error) { fail(error); }
+  }, 'primary'));
+}
+$('skip-gating').onclick = async () => {
+  try {
+    state = await post(['gates', 'switch'], { on: false });
+    openStep(step);
+  } catch (error) { fail(error); }
+};
+
+const setupButton = (textContent, onclick, className = '') => element('button', { textContent, onclick, className, disabled: running() });
+function showSetup([title, ...lines], ...buttons) {
+  $('cluster-setup').hidden = false;
+  document.body.classList.add('setup');
+  $('cluster-setup').replaceChildren(element('h2', { textContent: title }),
+    ...lines.map(t => element('p', { textContent: t })), ...(buttons.length ? [element('div', {}, ...buttons)] : []));
+}
 
 // ------------------------------------------------------------- cluster check
 
@@ -502,27 +813,22 @@ function showClusterSetup(info) {
       renderNavigation();
     }
   };
-  const button = (textContent, onclick, className = '') => element('button', { textContent, onclick, className, disabled: running() });
-  const box = $('cluster-setup');
-  box.hidden = false;
-  document.body.classList.add('setup');
   $('counts').textContent = '';
   viewer.setPoints(new Float32Array(), new Float64Array(), 0, [0, 1]);
-  const text = (title, ...lines) => [element('h2', { textContent: title }), ...lines.map(t => element('p', { textContent: t }))];
   if (info.nothing) {
-    box.replaceChildren(...text('Nothing to check', 'The earlier steps removed no cells, so none can be restored. Apply this step to continue.'));
+    showSetup(['Nothing to check', 'The earlier steps removed no cells, so none can be restored. Apply this step to continue.']);
   } else if (!info.on) {
-    box.replaceChildren(...text('Check the earlier steps by clustering',
+    showSetup(['Check the earlier steps by clustering',
       'This optional step groups kept and removed cells by their markers. You can then restore cells that were removed by mistake, and remove kept cells that look like artifacts.',
-      info.inConfig ? 'You chose to skip it.' : 'It is turned off in your config file (metaQC). Turning it on here does not change that file.'),
-    element('div', {}, button('Turn on', task('switch', { on: true }), 'primary')));
+      info.inConfig ? 'You chose to skip it.' : 'It is turned off in your config file (metaQC). Turning it on here does not change that file.'],
+    setupButton('Turn on', task('switch', { on: true }), 'primary'));
   } else {
-    box.replaceChildren(...text('Group cells by their markers',
+    showSetup(['Group cells by their markers',
       info.chunks > 1
         ? `You choose the settings on ${number(info.first)} of ${number(info.total)} cells, picked at random. Applying the step uses them for all ${info.chunks} parts of the data.`
         : `All ${number(info.total)} cells, kept and removed, are grouped together.`,
-      'This can take from seconds to many minutes, depending on the number of cells.'),
-    element('div', {}, button('Group cells', task('start'), 'primary'), button('Skip this step', task('switch', { on: false }))));
+      'This can take from seconds to many minutes, depending on the number of cells.'],
+    setupButton('Group cells', task('start'), 'primary'), setupButton('Skip this step', task('switch', { on: false })));
   }
 }
 $('skip-clusters').onclick = async () => {
@@ -617,11 +923,12 @@ let facets = null;  // small plots of the open marker, one per sample
 
 async function loadFacets() {
   const token = loading;
-  if (facets?.item !== item) { facets = null; $('facets').replaceChildren(); }
+  thumbnails = null;
+  if (facets?.step !== step || facets.item !== item) { facets = null; $('facets').replaceChildren(); }
   // earlier markers' cutoffs may have changed, so always ask again
-  const loaded = await getJSON('facets', item);
+  const loaded = await (onGate() ? getJSON('gates', 'facets', item) : getJSON('facets', item));
   if (token !== loading) return;
-  facets = { item, ...loaded };
+  facets = { step, item, ...loaded };
   $('facets').replaceChildren(...facets.samples.map(plot => {
     const { columns } = facets, rows = plot.density.length / columns;
     plot.canvas = element('canvas', { width: columns * 2, height: rows * 2 });
@@ -636,9 +943,11 @@ async function loadFacets() {
 function drawFacets() {
   if (!facets || facets.item !== item || !chosen) return;
   const { columns, range: [low, high] } = facets;
-  for (const { canvas, density, quantiles } of facets.samples) {
+  for (const { name, canvas, density, quantiles } of facets.samples) {
     const c = canvas.getContext('2d'), rows = density.length / columns;
-    const lines = chosen.map(p => {
+    const gate = !onGate() ? null : name === sample ? chosen[0]
+      : (drafts.get(draftKey(draftName(item, name))) || [itemInfo().cutoffs[name]])[0];
+    const lines = onGate() ? (gate === null ? [] : [(gate - low) / (high - low) * canvas.width]) : chosen.map(p => {
       const at = p / 100 * (quantiles.length - 1), i = Math.min(Math.floor(at), quantiles.length - 2);
       return (quantiles[i] + (quantiles[i + 1] - quantiles[i]) * (at - i) - low) / (high - low) * canvas.width;
     });
@@ -817,11 +1126,15 @@ async function followJob() {
     say();
     return;
   }
-  if (job.status === 'error') throw new Error(`The filter was not applied. ${job.message}`);
-  const summary = 'restored' in job
+  if (job.status === 'error') throw new Error(`${stepInfo(job.step).label} was not applied. ${job.message}`);
+  const summary = job.step === 'setContrast' ? 'Contrast applied. The next steps show images with these levels.'
+    : job.skipped ? 'Gating skipped.'
+    : 'classified' in job ? `Gating applied: ${(100 * job.classified).toFixed(1)}% of ${number(job.after)} cells have a type.`
+    : 'restored' in job
     ? `Cluster check applied: ${number(job.restored)} cells restored, ${number(job.dropped)} removed, ${number(job.after)} left.`
     : `${stepInfo(job.step).label} applied: ${number(job.after)} of ${number(job.before)} cells kept.`;
   const next = state.steps[state.steps.findIndex(s => s.name === job.step) + 1];
+  if (job.warning) throw new Error(`${summary} ${job.warning}`);
   if (next) {
     say(summary, element('button', {
       textContent: `Open ${next.label.toLowerCase()}`, onclick: () => { say(); openStep(next.name); },
@@ -839,19 +1152,26 @@ const settings = {
   'show-kept': true, 'show-removed': true, 'point-size': 4, 'point-opacity': 0.7, 'show-outlines': false,
   // where kept cells would hide the tissue that is being judged
   'show-kept-regions': false, 'show-kept-percentiles': false, 'show-kept-clusters': true,
+  'show-kept-gates': true, 'show-removed-gates': false, 'show-kept-types': true, 'show-removed-types': true,
 };
 try { Object.assign(settings, JSON.parse(localStorage.cylinter || '{}')); } catch { /* use defaults */ }
-const settingName = id => (id === 'show-kept' && state && (onRegions() || byPercentile() || onClusters())
+const settingName = id => (state && gatingOn() && (id === 'show-kept' || id === 'show-removed')
+  ? `${id}-${onTypes() ? 'types' : 'gates'}` : id === 'show-kept' && state && (onRegions() || byPercentile() || onClusters())
   ? `show-kept-${stepInfo().kind}` : id);
 
 function applySettings() {
   $('show-kept').checked = settings[settingName('show-kept')];
+  $('show-removed').checked = settings[settingName('show-removed')];
+  const gating = state && gatingOn();
+  $('kept-label').textContent = !gating ? 'Kept cells' : onTypes() ? 'Cells with a type' : 'Positive cells';
+  $('removed-label').textContent = !gating ? 'Removed cells' : onTypes() ? 'Other cells' : 'Negative cells';
   Object.assign(viewer.style, {
-    kept: $('show-kept').checked, removed: settings['show-removed'],
+    kept: $('show-kept').checked, removed: $('show-removed').checked,
     pointSize: settings['point-size'], pointOpacity: settings['point-opacity'],
   });
   const outlines = viewer.layers.find(l => l.name === 'outlines');
   if (outlines) { outlines.visible = settings['show-outlines']; loadLayer(outlines); }
+  if (state) paintTypes();
   if (state && onClusters()) {
     clusters.shown = { kept: viewer.style.kept, removed: viewer.style.removed };
     if (!$('map').hidden) clusters.paintTissue();
@@ -927,8 +1247,9 @@ function showImageControls(newImage) {
     black.oninput = () => change(black);
     white.oninput = () => change(white);
     layer.showLevels();
-    return [element('label', { className: 'slide' }, 'Black level ', black),
+    layer.rows = [element('label', { className: 'slide' }, 'Black level ', black),
       element('label', { className: 'slide' }, 'White level ', white)];
+    return layer.rows;
   };
   const swatch = layer => {
     const dot = element('span', { className: 'swatch' });
@@ -939,6 +1260,8 @@ function showImageControls(newImage) {
   const rows = base.flatMap(layer => {
     const box = element('input', { type: 'checkbox', checked: true });
     box.oninput = () => { layer.visible = box.checked; layer.showLevels(); loadLayer(layer); viewer.draw(); };
+    box.onchange = () => { if ((onContrast() && item !== layer.label) || onGate()) withCounterstain = box.checked; };
+    layer.show = on => { box.checked = on; for (const row of layer.rows) row.hidden = !on; box.oninput(); };
     return [element('label', { className: 'check' }, box, layer.label, swatch(layer)), ...levels(layer)];
   });
   const select = element('select', { id: 'marker' },

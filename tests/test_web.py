@@ -17,6 +17,10 @@ import yaml
 from cylinter.config import Config
 from cylinter.modules.areaFilter import apply_area_cutoffs
 from cylinter.modules.intensityFilter import apply_intensity_cutoffs
+from cylinter.modules.logTransform import logTransform
+from cylinter.modules.PCA import PCA
+from cylinter.modules.setContrast import select_samples
+from cylinter.web.gates import suggest_gate
 from cylinter.web.server import make_server
 from cylinter.utils import (
     _open_tiff_cached, artifact_detector_v3, single_channel_pyramid
@@ -484,7 +488,7 @@ def prune_session(session):
     data.to_parquet(session.checkpoint('areaFilter'))
     data.to_parquet(session.checkpoint('cycleCorrelation'))
     session = Session(session.config, session.config_path)
-    session.transform_cells()
+    session.run_automatic(logTransform)
     return session
 
 
@@ -691,3 +695,233 @@ def test_no_clusters_is_explained(cluster_session):
     for bad in ((1, 1, 1), (30, 2, 1), (30, 1, None)):
         with pytest.raises(UserError):
             clusters.save(*bad)
+
+
+# --------------------------------------------------------------------------
+# contrast and gating
+
+@pytest.fixture
+def gate_session(cluster_session):
+    config = cluster_session.config
+    config.gating = True
+    data = pd.read_parquet(cluster_session.checkpoint('pruneOutliers'))
+    data = logTransform(data, config, config)
+    for marker in ('CD3', 'CD8'):
+        data[marker] = data[marker].round(2)  # some cells lie on the gate
+    for module in ('metaQC', 'PCA', 'setContrast'):
+        data.to_parquet(cluster_session.checkpoint(module))
+    return cluster_session
+
+
+TYPES = [{'name': 'T', 'definition': ['+CD3'], 'subsets': ['CD8']},
+         {'name': 'Rest', 'definition': ['-CD3', '-CD8'], 'subsets': []}]
+
+
+def set_gates(session):
+    session.gates.save('CD3', 's1', 1.8, rest=True)
+    session.gates.save('CD8', 's1', 1.6)
+    session.gates.save('CD8', 's2', 1.75)
+
+
+def test_contrast(gate_session):
+    session, contrast = gate_session, gate_session.contrast
+    # the image has only two channels
+    contrast.channels = ['DNA1', 'CD3']
+    data = pd.read_parquet(session.checkpoint('PCA'))
+    shown = contrast.samples(session._mtime('PCA'))
+    for channel, sample in select_samples(data, contrast.channels).items():
+        assert shown[channel] == sample
+        raw = np.frombuffer(contrast.pixels(channel, sample), '<f8')
+        low, high, offset, factor = raw[:4]
+        assert low < high and (offset, factor) == (0, 1)
+        assert (np.diff(raw[4:]) >= 0).all()
+        thumbnail = contrast.thumbnail(channel, sample)
+        height, width = np.frombuffer(thumbnail, '<f8', 2)
+        assert len(thumbnail) == 32 + 2 * height * width
+        assert max(height, width) <= 256
+    contrast.save('CD3', 10.4, 200.6)
+    contrast.save('DNA1', 5, 5.2)
+    report = yaml.safe_load(open(session.report_path))['setContrast']
+    assert list(report.items()) == [('DNA1', [5, 6]), ('CD3', [10, 201])]
+    assert session.layer('s1', 'channel:CD3')['contrast'] == [10, 201]
+    for bad in (('CD3', 5, 5), ('CD3', 'x', 5), ('nope', 1, 2)):
+        with pytest.raises(UserError):
+            contrast.save(*bad)
+    before = session.checkpoint('PCA')
+    result = session.apply('setContrast')
+    assert result['before'] == result['after']
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(session.checkpoint('setContrast')),
+        pd.read_parquet(before))
+
+
+def test_gating_preview_matches_module(gate_session):
+    session, gates = gate_session, gate_session.gates
+    with pytest.raises(UserError, match='CD3, CD8'):
+        gates.preview(TYPES)
+    set_gates(session)
+    report = yaml.safe_load(open(session.report_path))['gating']
+    assert list(report.items()) == [
+        ('CD3, s1, A, 1', 1.8), ('CD3, s2, A, 1', 1.8),
+        ('CD8, s1, A, 1', 1.6), ('CD8, s2, A, 1', 1.75)]
+    # cells at the gate are negative, so put one gate right on some
+    on = float(pd.read_parquet(session.checkpoint('PCA'))['CD8'].median())
+    gates.save('CD8', 's1', on)
+    report['CD8, s1, A, 1'] = on
+    preview = gates.preview(TYPES)
+    gates.save_classes(TYPES)
+    result = session.apply('gating')
+    out = pd.read_parquet(session.checkpoint('gating'))
+    counts = out['class'].value_counts().to_dict()
+    assert {t['name']: t['cells'] for t in preview['types']} == {
+        name: counts.get(name, 0) for name in ('T', 'CD8_T', 'Rest')}
+    assert preview['unclassified'] == counts.get('unclassified', 0)
+    assert result['classified'] == (out['class'] != 'unclassified').mean()
+    names = [t['name'] for t in preview['types']]
+    for sample, group in out.groupby('Sample'):
+        n = len(group)
+        # the rule in app.js: positive cells are above the gate
+        for marker in ('CD3', 'CD8'):
+            values = np.frombuffer(gates.cells(marker, sample), '<f8', n, 8)
+            assert (values > report[f'{marker}, {sample}, A, 1']).sum() == (
+                group[f'{marker}_bool'].sum())
+        numbers = np.frombuffer(gates.sample_patterns(sample), '<u4', n)
+        types = np.array(preview['patterns'])[numbers]
+        assert [names[t] if t >= 0 else 'unclassified' for t in types] == (
+            group['class'].tolist())
+    pages = session.config.outDir / 'gating' / 'distributions'
+    assert {p.name for p in pages.iterdir()} == {
+        'CD3.pdf', 'CD8.pdf', 'multipage.pdf'}
+    assert (out['vector'] == [
+        f'{a:d}{b:d}' for a, b in zip(out['CD3_bool'], out['CD8_bool'])]).all()
+
+
+def test_only_changed_gating_pages_are_drawn_again(gate_session):
+    session = gate_session
+    set_gates(session)
+    session.gates.save_classes(TYPES)
+    session.apply('gating')
+    pages = session.config.outDir / 'gating' / 'distributions'
+    before = {p.name: p.stat().st_mtime_ns for p in pages.iterdir()}
+    session.gates.save('CD8', 's2', 1.7)
+    session.apply('gating')
+    after = {p.name: p.stat().st_mtime_ns for p in pages.iterdir()}
+    assert {name for name in after if after[name] != before[name]} == {
+        'CD8.pdf', 'multipage.pdf'}
+
+
+def test_overlapping_cell_types_are_refused(gate_session):
+    session, gates = gate_session, gate_session.gates
+    set_gates(session)
+    overlap = [TYPES[0], {'name': 'B', 'definition': ['+CD3'], 'subsets': []}]
+    assert gates.preview(overlap)['conflicts'][0]['first'] == 'T'
+    with pytest.raises(UserError, match='both T and B'):
+        gates.save_classes(overlap)
+    # no cell fits both until the gates change
+    apart = [{'name': 'A', 'definition': ['+CD3'], 'subsets': []},
+             {'name': 'B', 'definition': ['+CD8'], 'subsets': []}]
+    for sample in ('s1', 's2'):
+        gates.save('CD3', sample, 100)
+    gates.save_classes(apart)
+    for sample in ('s1', 's2'):
+        gates.save('CD3', sample, 0)
+    with pytest.raises(UserError, match='both A and B'):
+        session.apply('gating')
+    assert session._mtime('gating') is None
+
+
+@pytest.mark.parametrize('types', [
+    [], 'T', [{'name': 'T'}], [{**TYPES[0], 'name': ' '}],
+    [TYPES[0], TYPES[0]], [{**TYPES[0], 'name': 'unclassified'}],
+    [{**TYPES[0], 'definition': ['CD3']}],
+    [{**TYPES[0], 'definition': ['+nope']}],
+    [{**TYPES[0], 'subsets': ['CD3']}],
+    [{'name': 'T', 'definition': [], 'subsets': []}],
+    # the subtype of T would have the same name as the second type
+    [TYPES[0], {'name': 'CD8_T', 'definition': ['-CD3'], 'subsets': []}],
+])
+def test_bad_cell_types(gate_session, types):
+    set_gates(gate_session)
+    with pytest.raises(UserError):
+        gate_session.gates.save_classes(types)
+
+
+def test_cell_types_from_config(gate_session):
+    session, gates = gate_session, gate_session.gates
+    session.config._parse_classes({
+        'T': {'definition': ['+CD3', 'CD8'], 'subsets': []}})
+    assert gates.classes() == (
+        [{'name': 'T', 'definition': ['+CD3'], 'subsets': []}], None)
+    set_gates(session)
+    gates.save_classes(TYPES)
+    assert gates.classes() == (TYPES, None)
+    # a change in the config file wins over older types saved here
+    session.config._parse_classes({
+        'T': {'definition': ['-CD3', '+gone'], 'subsets': []}})
+    classes, problem = gates.classes()
+    assert classes[0]['definition'] == ['-CD3'] and 'gone' in problem
+    choices = gates.choices(session._read_report())
+    assert not gates.is_saved(choices)['Cell types']
+
+
+def test_gating_can_be_skipped(gate_session):
+    session = gate_session
+    session.gates.switch(False)
+    assert session.gates.items() == ['gating']
+    assert session.apply('gating')['skipped']
+    out = pd.read_parquet(session.checkpoint('gating'))
+    assert 'class' not in out
+    choices = session.gates.choices(session._read_report())
+    assert session._output_status('gating', choices) == 'done'
+    session.gates.switch(True)
+    choices = session.gates.choices(session._read_report())
+    assert session._output_status('gating', choices) == 'changed'
+
+
+def test_samples_left_out_of_gating(gate_session):
+    session = gate_session
+    session.config.samplesToRemoveGating = ['s2']
+    assert session.gates.describe()['samples'] == ['s1']
+    session.gates.save('CD3', 's1', 1.8)
+    session.gates.save('CD8', 's1', 1.6)
+    session.gates.save_classes(TYPES)
+    session.apply('gating')
+    out = pd.read_parquet(session.checkpoint('gating'))
+    assert set(out['Sample']) == {'s1'}
+    with pytest.raises(UserError):
+        session.gates.save('CD3', 's2', 1.8)
+
+
+def test_suggested_gate():
+    rng = np.random.default_rng(0)
+    values = np.concatenate([rng.normal(0.2, 0.03, 3000),
+                             rng.normal(0.7, 0.05, 1000), [np.nan]])
+    assert 0.3 < suggest_gate(values) < 0.55
+    assert suggest_gate([]) == 0.5 and suggest_gate([0.3, 0.3]) == 0.3
+
+
+def test_pca_runs_when_out_of_date(gate_session):
+    session = gate_session
+    session.config.outDir.joinpath('checkpoints', 'PCA.parquet').unlink()
+    session.run_automatic(PCA)
+    made = session._mtime('PCA')
+    assert made and (session.config.outDir / 'PCA').is_dir()
+    session.run_automatic(PCA)
+    assert session._mtime('PCA') == made
+
+
+def test_contrast_of_floating_point_images(gate_session):
+    session, contrast = gate_session, gate_session.contrast
+    contrast.channels = ['DNA1', 'CD3']
+    for path in (session.config.inDir / 'tif').iterdir():
+        image = tifffile.imread(path).astype('float32') / 65535 - 0.25
+        tifffile.imwrite(path, image, photometric='minisblack')
+    _open_tiff_cached.cache_clear()
+    raw = np.frombuffer(contrast.pixels('CD3', 's1'), '<f8')
+    low, high, offset, factor = raw[:4]
+    assert raw[4] <= low < high <= raw[-1] and offset < 0 and factor > 1
+    contrast.save('CD3', low, high)  # not rounded to whole numbers
+    assert session._read_report()['setContrast']['CD3'] == [low, high]
+    np.testing.assert_allclose(
+        session.layer('s1', 'channel:CD3')['contrast'],
+        [(low - offset) * factor, (high - offset) * factor])

@@ -250,6 +250,22 @@ def callback(self, viewer, channel, sample, data, initial_callback, next_widget,
     # )
 
 
+def select_samples(data, channels):
+    """Return {channel: sample on which to adjust its contrast}."""
+
+    # identify samples with 85th percentile of median cell signal intensity  
+    # (trying to avoid outliers associated with max values)
+    samples = {}
+    for ch in channels:
+        medians = data[['Sample', ch]].groupby('Sample').median()
+        percentile_value = medians.quantile(0.85).item()
+        differences = abs(medians - percentile_value)
+        # select sample whose median channel value is closest to quantile
+        selected_sample = differences.idxmin().item()  
+        samples[ch] = selected_sample
+    return samples
+
+
 # main
 def setContrast(data, self, args):
 
@@ -312,15 +328,9 @@ def setContrast(data, self, args):
         QtWidgets.QSizePolicy.Fixed,
     )
 
-    # identify samples with 85th percentile of median cell signal intensity  
-    # (trying to avoid outliers associated with max values)
-    for ch in [self.counterstainChannel] + abx_channels:
-        medians = data[['Sample', ch]].groupby('Sample').median()
-        percentile_value = medians.quantile(0.85).item()
-        differences = abs(medians - percentile_value)
-        # select sample whose median channel value is closest to quantile
-        selected_sample = differences.idxmin().item()  
-        channels_to_samples[ch] = selected_sample
+    channels_to_samples.update(select_samples(
+        data, [self.counterstainChannel] + abx_channels
+    ))
 
     # pass first channel and sample in channels_to_samples to callback
     channel = list(channels_to_samples.keys())[0]

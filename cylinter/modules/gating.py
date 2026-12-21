@@ -654,6 +654,534 @@ def callback(self, viewer, data, hist_widget, hist_layout, selection_widget, sel
             pass
 
 
+def expand_classes(classes, abx_channels):
+    """Return {class or subclass name: list of BooleanTerm}."""
+
+    # add ignored markers to inner dictionary of classes
+    for clss, inner_dict in classes.items():
+        terms = []
+        for name, channels in inner_dict.items():
+            terms.extend(channels) 
+        channel_list = [
+            str(i).split('~')[1] if '~' in str(i) else 
+            str(i) for i in terms
+        ]
+        ignore = sorted(set(abx_channels).difference(set(channel_list)))
+        boo = [BooleanTerm.parse_str(t) for t in ignore]
+        inner_dict['ignore'] = boo
+        classes[clss] = inner_dict
+
+    # create expanded dictionary of immunomarker signatures
+    signatures = {}
+    for clss, inner_dict in classes.items():
+
+        # generate all combinations of subset markers
+        combos = []
+        for length in range(0, len(inner_dict['subsets']) + 1):
+            combos.extend(combinations(inner_dict['subsets'], length))
+        combos = [sorted(i) for i in combos]
+
+        # name signatures
+        signature_names = [f"{'_'.join(i)}_{clss}" for i in combos]
+        signature_names[0] = clss  # removing "_" from base phenotype
+        
+        # generate complementary lists of negated subset markers
+        negated = [
+            list(set(inner_dict['subsets']).difference(set(i))) for 
+            i in combos
+        ]
+        negated = [sorted(i) for i in negated]
+        
+        # prepend minus signs to negated subset markers 
+        negated = [[f'-{element}' for element in inner_list] for 
+                   inner_list in negated]
+
+        # prepend plus signs to expressed subset markers 
+        combos = [[f'+{element}' for element in inner_list] for 
+                  inner_list in combos]
+        
+        # combine expressed and negated subset markers
+        subsets = [
+            expressed + not_expressed for expressed, not_expressed in zip(
+                combos, negated)
+        ]
+        
+        # write cell type subsets to signatures dictionary
+        for name, i in zip(signature_names, subsets):
+            boo = [BooleanTerm.parse_str(t) for t in i]
+            boo = inner_dict['definition'] + boo
+            boo = boo + inner_dict['ignore']
+            signatures[name] = boo
+
+    return signatures
+
+
+def class_members(data, terms):
+    """Return the index labels of cells that fulfill all terms."""
+
+    positives = pd.Series(
+        np.ones(len(data), dtype=bool), index=data.index
+    )  # row indices to pair down in IDing cells of each class
+    
+    for term in terms:
+        if term.negated is not None:
+            
+            try:
+                col = data[f'{term.name}_bool']
+            except KeyError:
+                logger.warning(
+                    'Aborting; classes dictionary '
+                    f'term {term.name} '
+                    'not a marker in dataframe.'
+                )
+                sys.exit()
+            
+            if term.negated:
+                col = ~col
+            positives = positives[col]
+
+    return positives.index
+
+
+def apply_gates(data, self, abx_channels, qc_report, gate_dir):
+    """Binarize signals at the gates and classify cells by the result."""
+
+    #######################################################################
+    # subtract gates and binarize data
+    
+    gated = pd.DataFrame()
+
+    for sample in natsorted(data['Sample'].unique()):
+
+        logger.info(f'Applying gates to sample {sample}')
+
+        cond = data['Condition'][data['Sample'] == sample].unique().item()
+        rep = data['Replicate'][data['Sample'] == sample].unique().item()
+        
+        # initialize dataframe to store zeroed sample data
+        gated_temp = pd.DataFrame()
+
+        gated_temp[['Sample', 'CellID']] = data[['Sample', 'CellID']][
+            data['Sample'] == sample
+        ]
+
+        for marker in abx_channels:
+
+            sample_data = data[marker][data['Sample'] == sample]
+
+            gate = qc_report['gating'][
+                f'{marker}, {sample}, {cond}, {rep}']
+
+            if gate is None:
+                print()
+                logger.info(
+                    'Aborting; some gates in QC report are '
+                    'missing (i.e. Null). Re-run the gating module '
+                    'to ensure all sample/marker combinations have a gate.'
+                )
+                sys.exit()
+
+            gated_temp[marker] = sample_data - gate
+
+        gated = pd.concat([gated, gated_temp], ignore_index=True)
+    
+    # include gate subtracted signal intensities in the output dataframe
+    # gated[[f'{i}_gated' for i in abx_channels]] = gated.iloc[:, 2:]
+    
+    gated[abx_channels] = gated[abx_channels] > 0.0
+
+    data = data.merge(
+        gated, how='inner', on=['Sample', 'CellID'],
+        suffixes=(None, '_bool')
+    )
+
+    bool_cols = [f'{i}_bool' for i in abx_channels]
+
+    digits = np.where(data[bool_cols].to_numpy(dtype=bool), b'1', b'0')
+    data['vector'] = np.ascontiguousarray(digits).view(
+        f'S{len(bool_cols)}').ravel().astype(str)
+
+    total_vector_counts = (
+        data
+        .groupby('vector')
+        .size()
+        .sort_values(ascending=False)
+    )
+
+    selected_vector_counts = total_vector_counts[
+        total_vector_counts >= self.vectorThreshold]
+
+    print()
+    logger.info(
+        '%d Boolean vectors with >= %d events.',
+        len(selected_vector_counts), self.vectorThreshold
+    )
+
+    #######################################################################
+    # plot Boolean vector counts
+
+    sns.set_style('white')
+
+    fig, ax = plt.subplots()
+
+    plt.bar(
+        x=list(range(len(total_vector_counts))),
+        height=total_vector_counts, lw=0.0, color='grey'
+    )
+    ax.set_xlabel('Vector', fontsize=15, labelpad=10)
+    ax.set_ylabel('Count', fontsize=15, labelpad=10)
+    plt.yscale('log')
+    plt.xticks(rotation=90)
+    plt.tight_layout()
+    plt.savefig(os.path.join(gate_dir, 'total_vector_counts.pdf'))
+    plt.close('all')
+
+    #######################################################################
+    # plot heatmap of Boolean vectors >= vectorThreshold
+    font_scaler = 1.0
+    
+    unique_vectors = (
+        data[['vector'] + bool_cols][
+            data['vector'].isin(selected_vector_counts.index)]
+        .drop_duplicates(subset=bool_cols)
+        .set_index(keys='vector')
+        .reindex(selected_vector_counts.index)
+    )
+
+    if not unique_vectors.empty:
+        
+        num_rows = unique_vectors.shape[0]
+        num_cols = unique_vectors.shape[1]
+
+        sns.set(font_scale=font_scaler)
+        sns.set_style('white')
+        fig, axs = plt.subplots(
+            1, 2, figsize=(num_cols, (num_rows / 2) + 2), sharey=False,
+            gridspec_kw=dict(width_ratios=[1, 0.25])
+        )
+        
+        heatmap = sns.heatmap(
+            unique_vectors, annot=False, lw=0.1, linecolor='k',
+            xticklabels=True, cmap='Greys', vmax=1.75, cbar=False,
+            square=False, ax=axs[0]
+        )
+
+        heatmap.set_xticklabels(
+            [i.get_text().split('_bool')[0] for
+             i in heatmap.get_xticklabels()], rotation=90
+        )
+
+        for _, spine in heatmap.spines.items():
+            spine.set_linewidth(2)
+        axs[0].set_ylabel('')
+        axs[0].set_yticks([])
+        axs[0].set_xlabel(
+            'Marker', fontsize=18, labelpad=20, fontweight='bold'
+        )
+
+        selected_vector_counts = pd.DataFrame(selected_vector_counts)
+        selected_vector_counts.reset_index(inplace=True)
+        selected_vector_counts.rename(columns={0: 'counts'}, inplace=True)
+        
+        # avoiding matplotlib info statement: "Using categorical units 
+        # to plot a list of strings that are all parsable as floats or 
+        # dates." caused by the below plotting function
+        mlogger = logging.getLogger('matplotlib')
+        mlogger.setLevel(logging.WARNING)
+
+        sns.barplot(
+            x=selected_vector_counts['counts'],
+            y=selected_vector_counts['vector'],
+            orient='horizontal', color='grey', ax=axs[1]
+        )
+        plt.xscale('log')
+        axs[1].invert_yaxis()
+        axs[1].spines['left'].set_visible(False)
+        axs[1].spines['right'].set_visible(False)
+        axs[1].spines['top'].set_visible(False)
+        axs[1].set_xlabel(
+                'Cell Count', fontsize=18, labelpad=10, fontweight='bold'
+            )
+        axs[1].set_ylabel('')
+        axs[1].set_yticks([])
+
+        plt.subplots_adjust(wspace=-0.1)
+        plt.tight_layout()
+        plt.savefig(os.path.join(gate_dir, 'threshold_vectors.pdf'))
+        plt.close('all')
+
+    else:
+        logger.info(
+            'No vector signatures to plot for '
+            'threshold_vectors.pdf, skipping.'
+        )
+
+    #######################################################################
+    # classify cells in dataframe
+    
+    signatures = expand_classes(self.classes, abx_channels)
+
+    # write signatures to yaml file 
+    f = open(os.path.join(gate_dir, 'signatures.yml'), 'w')
+    sigs = {
+        key: [f'{value}/~{value}' if value.negated is None else
+              str(value) for value in values] for 
+        key, values in signatures.items()
+    }
+    yaml.dump(sigs, f)
+
+    if signatures: 
+        data['class'] = None
+        for class_name, terms in signatures.items():
+            
+            members = class_members(data, terms)
+
+            indexer = (members, 'class')
+            conflicts = set(data.loc[indexer][data.loc[indexer].notna()])
+            if conflicts:
+                raise ValueError(
+                    f"Boolean class '{class_name}' "
+                    f"overlaps with {conflicts}"
+                )
+            data.loc[indexer] = class_name
+
+        data['class'] = data['class'].fillna('unclassified')
+        data['class'] = data['class'].astype('str')
+
+    else:
+        print()
+        logger.info(
+            'No cell state classifications have been made. Please '
+            'update "classes" dictionary in config.yml.'
+        )
+        sys.exit()
+
+    classified_counts = data.groupby('class').size()
+    classified_counts.sort_values(ascending=False, inplace=True)
+    classified_counts.name = 'cell_count'
+    classified_counts.index.name = 'class'
+    classified_counts = classified_counts.reset_index()
+
+    log_banner(logger.info, 'Boolean classifications')
+    log_multiline(logger.info, classified_counts.to_string(index=False))
+
+    pct_classified = classified_counts['cell_count'][
+        classified_counts[
+            'class'] != 'unclassified'].sum() / len(data) * 100
+
+    unclassified = data[data['class'] == 'unclassified']
+
+    unclassified_vector_counts = (
+        unclassified
+        .groupby('vector')
+        .size()
+        .sort_values(ascending=False)
+    )
+
+    unclassified_vector_counts = unclassified_vector_counts[
+        unclassified_vector_counts >= self.vectorThreshold
+    ]
+
+    unique_unclassified_vectors = (
+        unclassified[['vector'] + bool_cols][
+            unclassified['vector'].isin(unclassified_vector_counts.index)]
+        .drop_duplicates(subset=bool_cols)
+        .set_index(keys='vector')
+    )
+    
+    logger.info('')
+    logger.info(
+        'Current classification accounts for %.2f%% of data; '
+        '%d Boolean vectors with >= %d events remain unclassified.',
+        pct_classified, len(unique_unclassified_vectors), 
+        self.vectorThreshold
+    )
+
+    #######################################################################
+    # plot heatmap of Boolean vectors >= vectorThreshold left unclassified
+
+    if not unique_unclassified_vectors.empty:
+
+        sns.set(font_scale=1)
+        sns.set_style('white')
+
+        num_rows = unique_unclassified_vectors.shape[0]
+        num_cols = unique_unclassified_vectors.shape[1]
+
+        fig, axs = plt.subplots(
+            1, 2, figsize=(num_cols, (num_rows / 2) + 2), sharey=False,
+            gridspec_kw=dict(width_ratios=[1, 0.25])
+        )
+
+        heatmap = sns.heatmap(
+            unique_unclassified_vectors, annot=False, lw=0.1, linecolor='k',
+            xticklabels=True, cmap='Greys', vmax=1.75, cbar=False,
+            square=False, ax=axs[0]
+        )
+
+        heatmap.set_xticklabels(
+            [i.get_text().split('_bool')[0] for i in 
+             heatmap.get_xticklabels()], rotation=90
+        )
+
+        for _, spine in heatmap.spines.items():
+            spine.set_linewidth(2)
+
+        axs[0].set_ylabel('')
+        axs[0].set_yticks([])
+        axs[0].set_xlabel(
+            'Marker', fontsize=18, labelpad=20, fontweight='bold'
+        )
+
+        unclassified_vector_counts = pd.DataFrame(
+            unclassified_vector_counts
+        )
+        unclassified_vector_counts.rename(
+                columns={0: 'counts'}, inplace=True
+        )
+        
+        sns.barplot(
+            data=unclassified_vector_counts, x='counts',
+            y=unclassified_vector_counts.index, orient='horizontal',
+            color='grey', ax=axs[1]
+        )
+
+        plt.xscale('log')
+        axs[1].invert_yaxis()
+        axs[1].spines['left'].set_visible(False)
+        axs[1].spines['right'].set_visible(False)
+        axs[1].spines['top'].set_visible(False)
+        axs[1].set_xlabel(
+            'Cell Count', fontsize=18, labelpad=10, fontweight='bold'
+        )
+        axs[1].set_ylabel('')
+        axs[1].set_yticks([])
+        plt.subplots_adjust(wspace=-0.1)
+        plt.tight_layout()
+        plt.savefig(os.path.join(gate_dir, 'unclassified_vectors.pdf'))
+        plt.close('all')
+
+    #######################################################################
+    # plot heatmap of classified cell type signatures
+
+    classes = pd.DataFrame.from_dict(signatures)
+    table = pd.DataFrame(columns=abx_channels)
+
+    for cls in classes.columns:
+        class_declarations = classes[cls].copy()
+        class_declarations.index = [i.name for i in class_declarations]
+        channel_negations = [
+            class_declarations[i].negated for i in abx_channels
+        ]
+        row = dict(zip(abx_channels, channel_negations))
+        table = pd.concat(
+            [table, pd.DataFrame(index=[cls], data=[row])], 
+            ignore_index=False
+        )
+
+    # apply the custom function to invert Boolean calls in the dataFrame
+    table = table.map(invert_bool)
+    
+    # create two Boolean heatmaps; one in which "don't cares" are filled
+    # with 0s, and one in which they are filled with 1s
+    black = table.copy()
+    black[black.isna()] = 0
+    black = black.astype('int')
+    
+    white = table.copy()
+    white[white.isna()] = 3
+    white = white.astype('int')
+    white[white == 0] = 2
+    white[white == 3] = 1
+
+    num_classes = table.shape[0]
+    num_markers = table.shape[1]
+    
+    fig, ax = plt.subplots(figsize=(num_markers / 2, num_classes / 2))
+
+    x = np.arange(num_markers + 1)
+    y = np.arange(num_classes + 1)
+    xs, ys = np.meshgrid(x, y[::-1])
+
+    triangles1 = [
+        (i + j * (num_markers + 1), i + 1 + j * (num_markers + 1),
+         i + (j + 1) * (num_markers + 1)) for j in range(num_classes) for
+        i in range(num_markers)
+    ]
+    triang1 = Triangulation(xs.ravel(), ys.ravel(), triangles1)
+
+    triangles2 = [
+        (i + 1 + j * (num_markers + 1), 
+         i + 1 + (j + 1) * (num_markers + 1),
+         i + (j + 1) * (num_markers + 1)) for j in range(num_classes) for
+        i in range(num_markers)
+    ]
+    triang2 = Triangulation(xs.ravel(), ys.ravel(), triangles2)
+    
+    ax.tripcolor(
+        triang1, white.values.ravel(), lw=0.0, cmap='Greys_r', 
+        vmin=0, vmax=2
+    ) 
+    ax.tripcolor(
+        triang2, 1 - black.values.ravel(), lw=0.0, cmap='Greys_r',
+        vmin=-1, vmax=1
+    )
+    # vmin and vmax values set to create grey color
+
+    for i in range(num_markers + 1):
+        ax.axvline(x=i, ymin=0, ymax=num_classes, c='k', lw=0.7)
+    plt.xlim([0, num_markers])
+
+    for i in range(num_classes + 1):
+        ax.axhline(y=i, xmin=0, xmax=num_markers, c='k', lw=0.7)
+    plt.ylim([0, num_classes])
+
+    custom_xtick_locations = list(range(num_markers))
+    custom_xtick_labels = abx_channels
+    plt.xticks(
+        [i + 0.5 for i in custom_xtick_locations], custom_xtick_labels,
+        fontsize=10, rotation=90
+    )
+
+    custom_ytick_locations = list(range(num_classes))
+    custom_ytick_labels = table.index
+    plt.yticks(
+        [i + 0.5 for i in custom_ytick_locations[::-1]], 
+        custom_ytick_labels, fontsize=10, rotation=0
+    )
+
+    legend_elements = []
+
+    legend_elements.append(
+        Line2D([0], [0], marker='s', color='none', label='True',
+               markerfacecolor='gray', markeredgecolor='k',
+               lw=0.01, markersize=12)
+    )
+
+    legend_elements.append(
+        Line2D([0], [0], marker='s', color='none', label='False',
+               markerfacecolor='white', markeredgecolor='k',
+               lw=0.01, markersize=12)
+    )
+
+    ax.legend(
+        handles=legend_elements, prop={'size': 8}, loc='upper left',
+        bbox_to_anchor=[1.01, 1.1], labelspacing=1.0, frameon=False
+    )
+
+    plt.title(
+        'Classification accounts '
+        'for {:.2f}% of data'.format(pct_classified),
+        size=8
+    )
+    plt.savefig(
+        os.path.join(gate_dir, 'class_signatures.pdf'), bbox_inches='tight'
+    )
+    plt.close('all')
+
+    return data
+
+
 # main
 def gating(data, self, args):
 
@@ -758,36 +1286,36 @@ def gating(data, self, args):
         #######################################################################
         # gate data
 
-        viewer = napari.Viewer(title='CyLinter (Gating)')
-
-        # generate PDF refresh Qt widget
-        pdf_widget = QtWidgets.QWidget()
-        pdf_layout = QtWidgets.QVBoxLayout(pdf_widget)
-
-        pdf_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Fixed,
-        )
-        
-        # generate sample selection Qt widget
-        selection_widget = QtWidgets.QWidget()
-        selection_layout = QtWidgets.QVBoxLayout(selection_widget)
-        
-        selection_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Fixed,
-        )
-
-        # generate histogram Qt widget
-        hist_widget = QtWidgets.QWidget()
-        hist_layout = QtWidgets.QVBoxLayout(hist_widget)
-        
-        hist_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed,
-            QtWidgets.QSizePolicy.Fixed
-        )
-
         if any(value is None for value in qc_report['gating'].values()):
+            viewer = napari.Viewer(title='CyLinter (Gating)')
+
+            # generate PDF refresh Qt widget
+            pdf_widget = QtWidgets.QWidget()
+            pdf_layout = QtWidgets.QVBoxLayout(pdf_widget)
+
+            pdf_widget.setSizePolicy(
+                QtWidgets.QSizePolicy.Fixed,
+                QtWidgets.QSizePolicy.Fixed,
+            )
+        
+            # generate sample selection Qt widget
+            selection_widget = QtWidgets.QWidget()
+            selection_layout = QtWidgets.QVBoxLayout(selection_widget)
+        
+            selection_widget.setSizePolicy(
+                QtWidgets.QSizePolicy.Fixed,
+                QtWidgets.QSizePolicy.Fixed,
+            )
+
+            # generate histogram Qt widget
+            hist_widget = QtWidgets.QWidget()
+            hist_layout = QtWidgets.QVBoxLayout(hist_widget)
+        
+            hist_widget.setSizePolicy(
+                QtWidgets.QSizePolicy.Fixed,
+                QtWidgets.QSizePolicy.Fixed
+            )
+
             for key, value in qc_report['gating'].items():
                 if qc_report['gating'][key] is None:
                     marker_name = key.split(', ')[0]
@@ -815,514 +1343,7 @@ def gating(data, self, args):
 
             napari.run()
 
-        else:
-            pass
-
-        #######################################################################
-        # subtract gates and binarize data
-        
-        gated = pd.DataFrame()
-
-        for sample in natsorted(data['Sample'].unique()):
-
-            logger.info(f'Applying gates to sample {sample}')
-
-            cond = data['Condition'][data['Sample'] == sample].unique().item()
-            rep = data['Replicate'][data['Sample'] == sample].unique().item()
-            
-            # initialize dataframe to store zeroed sample data
-            gated_temp = pd.DataFrame()
-
-            gated_temp[['Sample', 'CellID']] = data[['Sample', 'CellID']][
-                data['Sample'] == sample
-            ]
-
-            for marker in abx_channels:
-
-                sample_data = data[marker][data['Sample'] == sample]
-
-                gate = qc_report['gating'][
-                    f'{marker}, {sample}, {cond}, {rep}']
-
-                if gate is None:
-                    print()
-                    logger.info(
-                        'Aborting; some gates in QC report are '
-                        'missing (i.e. Null). Re-run the gating module '
-                        'to ensure all sample/marker combinations have a gate.'
-                    )
-                    sys.exit()
-
-                gated_temp[marker] = sample_data - gate
-
-            gated = pd.concat([gated, gated_temp], ignore_index=True)
-        
-        # include gate subtracted signal intensities in the output dataframe
-        # gated[[f'{i}_gated' for i in abx_channels]] = gated.iloc[:, 2:]
-        
-        gated[abx_channels] = gated[abx_channels] > 0.0
-
-        data = data.merge(
-            gated, how='inner', on=['Sample', 'CellID'],
-            suffixes=(None, '_bool')
-        )
-
-        bool_cols = [f'{i}_bool' for i in abx_channels]
-
-        data['vector'] = data[bool_cols].apply(
-            lambda row: ''.join('1' if cell else '0' for cell in row), axis=1
-        )
-
-        total_vector_counts = (
-            data
-            .groupby('vector')
-            .size()
-            .sort_values(ascending=False)
-        )
-
-        selected_vector_counts = total_vector_counts[
-            total_vector_counts >= self.vectorThreshold]
-
-        print()
-        logger.info(
-            '%d Boolean vectors with >= %d events.',
-            len(selected_vector_counts), self.vectorThreshold
-        )
-
-        #######################################################################
-        # plot Boolean vector counts
-
-        sns.set_style('white')
-
-        fig, ax = plt.subplots()
-
-        plt.bar(
-            x=list(range(len(total_vector_counts))),
-            height=total_vector_counts, lw=0.0, color='grey'
-        )
-        ax.set_xlabel('Vector', fontsize=15, labelpad=10)
-        ax.set_ylabel('Count', fontsize=15, labelpad=10)
-        plt.yscale('log')
-        plt.xticks(rotation=90)
-        plt.tight_layout()
-        plt.savefig(os.path.join(gate_dir, 'total_vector_counts.pdf'))
-        plt.close('all')
-
-        #######################################################################
-        # plot heatmap of Boolean vectors >= vectorThreshold
-        font_scaler = 1.0
-        
-        unique_vectors = (
-            data[['vector'] + bool_cols][
-                data['vector'].isin(selected_vector_counts.index)]
-            .drop_duplicates(subset=bool_cols)
-            .set_index(keys='vector')
-            .reindex(selected_vector_counts.index)
-        )
-
-        if not unique_vectors.empty:
-            
-            num_rows = unique_vectors.shape[0]
-            num_cols = unique_vectors.shape[1]
-
-            sns.set(font_scale=font_scaler)
-            sns.set_style('white')
-            fig, axs = plt.subplots(
-                1, 2, figsize=(num_cols, (num_rows / 2) + 2), sharey=False,
-                gridspec_kw=dict(width_ratios=[1, 0.25])
-            )
-            
-            heatmap = sns.heatmap(
-                unique_vectors, annot=False, lw=0.1, linecolor='k',
-                xticklabels=True, cmap='Greys', vmax=1.75, cbar=False,
-                square=False, ax=axs[0]
-            )
-
-            heatmap.set_xticklabels(
-                [i.get_text().split('_bool')[0] for
-                 i in heatmap.get_xticklabels()], rotation=90
-            )
-
-            for _, spine in heatmap.spines.items():
-                spine.set_linewidth(2)
-            axs[0].set_ylabel('')
-            axs[0].set_yticks([])
-            axs[0].set_xlabel(
-                'Marker', fontsize=18, labelpad=20, fontweight='bold'
-            )
-
-            selected_vector_counts = pd.DataFrame(selected_vector_counts)
-            selected_vector_counts.reset_index(inplace=True)
-            selected_vector_counts.rename(columns={0: 'counts'}, inplace=True)
-            
-            # avoiding matplotlib info statement: "Using categorical units 
-            # to plot a list of strings that are all parsable as floats or 
-            # dates." caused by the below plotting function
-            mlogger = logging.getLogger('matplotlib')
-            mlogger.setLevel(logging.WARNING)
-
-            sns.barplot(
-                x=selected_vector_counts['counts'],
-                y=selected_vector_counts['vector'],
-                orient='horizontal', color='grey', ax=axs[1]
-            )
-            plt.xscale('log')
-            axs[1].invert_yaxis()
-            axs[1].spines['left'].set_visible(False)
-            axs[1].spines['right'].set_visible(False)
-            axs[1].spines['top'].set_visible(False)
-            axs[1].set_xlabel(
-                    'Cell Count', fontsize=18, labelpad=10, fontweight='bold'
-                )
-            axs[1].set_ylabel('')
-            axs[1].set_yticks([])
-
-            plt.subplots_adjust(wspace=-0.1)
-            plt.tight_layout()
-            plt.savefig(os.path.join(gate_dir, 'threshold_vectors.pdf'))
-            plt.close('all')
-
-        else:
-            logger.info(
-                'No vector signatures to plot for '
-                'threshold_vectors.pdf, skipping.'
-            )
-
-        #######################################################################
-        # classify cells in dataframe
-        
-        # add ignored markers to inner dictionary of self.classes
-        for clss, inner_dict in self.classes.items():
-            terms = []
-            for name, channels in inner_dict.items():
-                terms.extend(channels) 
-            channel_list = [
-                str(i).split('~')[1] if '~' in str(i) else 
-                str(i) for i in terms
-            ]
-            ignore = sorted(set(abx_channels).difference(set(channel_list)))
-            boo = [BooleanTerm.parse_str(t) for t in ignore]
-            inner_dict['ignore'] = boo
-            self.classes[clss] = inner_dict
-
-        # create expanded dictionary of immunomarker signatures
-        signatures = {}
-        for clss, inner_dict in self.classes.items():
-
-            # generate all combinations of subset markers
-            combos = []
-            for length in range(0, len(inner_dict['subsets']) + 1):
-                combos.extend(combinations(inner_dict['subsets'], length))
-            combos = [sorted(i) for i in combos]
-
-            # name signatures
-            signature_names = [f"{'_'.join(i)}_{clss}" for i in combos]
-            signature_names[0] = clss  # removing "_" from base phenotype
-            
-            # generate complementary lists of negated subset markers
-            negated = [
-                list(set(inner_dict['subsets']).difference(set(i))) for 
-                i in combos
-            ]
-            negated = [sorted(i) for i in negated]
-            
-            # prepend minus signs to negated subset markers 
-            negated = [[f'-{element}' for element in inner_list] for 
-                       inner_list in negated]
-
-            # prepend plus signs to expressed subset markers 
-            combos = [[f'+{element}' for element in inner_list] for 
-                      inner_list in combos]
-            
-            # combine expressed and negated subset markers
-            subsets = [
-                expressed + not_expressed for expressed, not_expressed in zip(
-                    combos, negated)
-            ]
-            
-            # write cell type subsets to signatures dictionary
-            for name, i in zip(signature_names, subsets):
-                boo = [BooleanTerm.parse_str(t) for t in i]
-                boo = inner_dict['definition'] + boo
-                boo = boo + inner_dict['ignore']
-                signatures[name] = boo
-
-        # write signatures to yaml file 
-        f = open(os.path.join(gate_dir, 'signatures.yml'), 'w')
-        sigs = {
-            key: [f'{value}/~{value}' if value.negated is None else
-                  str(value) for value in values] for 
-            key, values in signatures.items()
-        }
-        yaml.dump(sigs, f)
-
-        if signatures: 
-            data['class'] = None
-            for class_name, terms in signatures.items():
-                
-                positives = pd.Series(
-                    np.ones(len(data), dtype=bool), index=data.index
-                )  # row indices to pair down in IDing cells of each class
-                
-                for term in terms:
-                    if term.negated is not None:
-                        
-                        try:
-                            col = data[f'{term.name}_bool']
-                        except KeyError:
-                            logger.warning(
-                                'Aborting; classes dictionary '
-                                f'term {term.name} '
-                                'not a marker in dataframe.'
-                            )
-                            sys.exit()
-                        
-                        if term.negated:
-                            col = ~col
-                        positives = positives[col]
-
-                indexer = (positives.index, 'class')
-                conflicts = set(data.loc[indexer][data.loc[indexer].notna()])
-                if conflicts:
-                    raise ValueError(
-                        f"Boolean class '{class_name}' "
-                        f"overlaps with {conflicts}"
-                    )
-                data.loc[indexer] = class_name
-
-            data['class'] = data['class'].fillna('unclassified')
-            data['class'] = data['class'].astype('str')
-
-        else:
-            print()
-            logger.info(
-                'No cell state classifications have been made. Please '
-                'update "classes" dictionary in config.yml.'
-            )
-            sys.exit()
-
-        classified_counts = data.groupby('class').size()
-        classified_counts.sort_values(ascending=False, inplace=True)
-        classified_counts.name = 'cell_count'
-        classified_counts.index.name = 'class'
-        classified_counts = classified_counts.reset_index()
-
-        log_banner(logger.info, 'Boolean classifications')
-        log_multiline(logger.info, classified_counts.to_string(index=False))
-
-        pct_classified = classified_counts['cell_count'][
-            classified_counts[
-                'class'] != 'unclassified'].sum() / len(data) * 100
-
-        unclassified = data[data['class'] == 'unclassified']
-
-        unclassified_vector_counts = (
-            unclassified
-            .groupby('vector')
-            .size()
-            .sort_values(ascending=False)
-        )
-
-        unclassified_vector_counts = unclassified_vector_counts[
-            unclassified_vector_counts >= self.vectorThreshold
-        ]
-
-        unique_unclassified_vectors = (
-            unclassified[['vector'] + bool_cols][
-                unclassified['vector'].isin(unclassified_vector_counts.index)]
-            .drop_duplicates(subset=bool_cols)
-            .set_index(keys='vector')
-        )
-        
-        logger.info('')
-        logger.info(
-            'Current classification accounts for %.2f%% of data; '
-            '%d Boolean vectors with >= %d events remain unclassified.',
-            pct_classified, len(unique_unclassified_vectors), 
-            self.vectorThreshold
-        )
-
-        #######################################################################
-        # plot heatmap of Boolean vectors >= vectorThreshold left unclassified
-
-        if not unique_unclassified_vectors.empty:
-
-            sns.set(font_scale=1)
-            sns.set_style('white')
-
-            num_rows = unique_unclassified_vectors.shape[0]
-            num_cols = unique_unclassified_vectors.shape[1]
-
-            fig, axs = plt.subplots(
-                1, 2, figsize=(num_cols, (num_rows / 2) + 2), sharey=False,
-                gridspec_kw=dict(width_ratios=[1, 0.25])
-            )
-
-            heatmap = sns.heatmap(
-                unique_unclassified_vectors, annot=False, lw=0.1, linecolor='k',
-                xticklabels=True, cmap='Greys', vmax=1.75, cbar=False,
-                square=False, ax=axs[0]
-            )
-
-            heatmap.set_xticklabels(
-                [i.get_text().split('_bool')[0] for i in 
-                 heatmap.get_xticklabels()], rotation=90
-            )
-
-            for _, spine in heatmap.spines.items():
-                spine.set_linewidth(2)
-
-            axs[0].set_ylabel('')
-            axs[0].set_yticks([])
-            axs[0].set_xlabel(
-                'Marker', fontsize=18, labelpad=20, fontweight='bold'
-            )
-
-            unclassified_vector_counts = pd.DataFrame(
-                unclassified_vector_counts
-            )
-            unclassified_vector_counts.rename(
-                    columns={0: 'counts'}, inplace=True
-            )
-            
-            sns.barplot(
-                data=unclassified_vector_counts, x='counts',
-                y=unclassified_vector_counts.index, orient='horizontal',
-                color='grey', ax=axs[1]
-            )
-
-            plt.xscale('log')
-            axs[1].invert_yaxis()
-            axs[1].spines['left'].set_visible(False)
-            axs[1].spines['right'].set_visible(False)
-            axs[1].spines['top'].set_visible(False)
-            axs[1].set_xlabel(
-                'Cell Count', fontsize=18, labelpad=10, fontweight='bold'
-            )
-            axs[1].set_ylabel('')
-            axs[1].set_yticks([])
-            plt.subplots_adjust(wspace=-0.1)
-            plt.tight_layout()
-            plt.savefig(os.path.join(gate_dir, 'unclassified_vectors.pdf'))
-            plt.close('all')
-
-        #######################################################################
-        # plot heatmap of classified cell type signatures
-
-        classes = pd.DataFrame.from_dict(signatures)
-        table = pd.DataFrame(columns=abx_channels)
-
-        for cls in classes.columns:
-            class_declarations = classes[cls].copy()
-            class_declarations.index = [i.name for i in class_declarations]
-            channel_negations = [
-                class_declarations[i].negated for i in abx_channels
-            ]
-            row = dict(zip(abx_channels, channel_negations))
-            table = pd.concat(
-                [table, pd.DataFrame(index=[cls], data=[row])], 
-                ignore_index=False
-            )
-
-        # apply the custom function to invert Boolean calls in the dataFrame
-        table = table.map(invert_bool)
-        
-        # create two Boolean heatmaps; one in which "don't cares" are filled
-        # with 0s, and one in which they are filled with 1s
-        black = table.copy()
-        black[black.isna()] = 0
-        black = black.astype('int')
-        
-        white = table.copy()
-        white[white.isna()] = 3
-        white = white.astype('int')
-        white[white == 0] = 2
-        white[white == 3] = 1
-
-        num_classes = table.shape[0]
-        num_markers = table.shape[1]
-        
-        fig, ax = plt.subplots(figsize=(num_markers / 2, num_classes / 2))
-
-        x = np.arange(num_markers + 1)
-        y = np.arange(num_classes + 1)
-        xs, ys = np.meshgrid(x, y[::-1])
-
-        triangles1 = [
-            (i + j * (num_markers + 1), i + 1 + j * (num_markers + 1),
-             i + (j + 1) * (num_markers + 1)) for j in range(num_classes) for
-            i in range(num_markers)
-        ]
-        triang1 = Triangulation(xs.ravel(), ys.ravel(), triangles1)
-
-        triangles2 = [
-            (i + 1 + j * (num_markers + 1), 
-             i + 1 + (j + 1) * (num_markers + 1),
-             i + (j + 1) * (num_markers + 1)) for j in range(num_classes) for
-            i in range(num_markers)
-        ]
-        triang2 = Triangulation(xs.ravel(), ys.ravel(), triangles2)
-        
-        ax.tripcolor(
-            triang1, white.values.ravel(), lw=0.0, cmap='Greys_r', 
-            vmin=0, vmax=2
-        ) 
-        ax.tripcolor(
-            triang2, 1 - black.values.ravel(), lw=0.0, cmap='Greys_r',
-            vmin=-1, vmax=1
-        )
-        # vmin and vmax values set to create grey color
-
-        for i in range(num_markers + 1):
-            ax.axvline(x=i, ymin=0, ymax=num_classes, c='k', lw=0.7)
-        plt.xlim([0, num_markers])
-
-        for i in range(num_classes + 1):
-            ax.axhline(y=i, xmin=0, xmax=num_markers, c='k', lw=0.7)
-        plt.ylim([0, num_classes])
-
-        custom_xtick_locations = list(range(num_markers))
-        custom_xtick_labels = abx_channels
-        plt.xticks(
-            [i + 0.5 for i in custom_xtick_locations], custom_xtick_labels,
-            fontsize=10, rotation=90
-        )
-
-        custom_ytick_locations = list(range(num_classes))
-        custom_ytick_labels = table.index
-        plt.yticks(
-            [i + 0.5 for i in custom_ytick_locations[::-1]], 
-            custom_ytick_labels, fontsize=10, rotation=0
-        )
-
-        legend_elements = []
-
-        legend_elements.append(
-            Line2D([0], [0], marker='s', color='none', label='True',
-                   markerfacecolor='gray', markeredgecolor='k',
-                   lw=0.01, markersize=12)
-        )
-
-        legend_elements.append(
-            Line2D([0], [0], marker='s', color='none', label='False',
-                   markerfacecolor='white', markeredgecolor='k',
-                   lw=0.01, markersize=12)
-        )
-
-        ax.legend(
-            handles=legend_elements, prop={'size': 8}, loc='upper left',
-            bbox_to_anchor=[1.01, 1.1], labelspacing=1.0, frameon=False
-        )
-
-        plt.title(
-            'Classification accounts '
-            'for {:.2f}% of data'.format(pct_classified),
-            size=8
-        )
-        plt.savefig(
-            os.path.join(gate_dir, 'class_signatures.pdf'), bbox_inches='tight'
-        )
-        plt.close('all')
+        data = apply_gates(data, self, abx_channels, qc_report, gate_dir)
 
     data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding, self)
 

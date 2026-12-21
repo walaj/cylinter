@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (74 tests; new helpers are checked against reference implementations of
+  (95 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -84,10 +84,11 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   frequencyStats, curateThumbnails.
 - User choices persist in `outDir/cylinter_report.yml`.
 - `cylinter/web/` — browser interface for selectROIs, intensityFilter,
-  areaFilter, cycleCorrelation, pruneOutliers and metaQC (branch `web-ui`). Run
+  areaFilter, cycleCorrelation, pruneOutliers, metaQC, setContrast and gating
+  (branch `web-ui`). Run
   `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
   nothing has been run yet. Continue with
-  `cylinter --module PCA config.yml`.
+  `cylinter --module clustering config.yml`.
   - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
     selections. `server.py`: stdlib HTTP, localhost only. `static/`: plain
     JS and WebGL2, no build step.
@@ -97,8 +98,9 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   - pruneOutliers is reviewed marker by marker, not sample by sample
     (`items` in the state). A marker shows the cells that survive the saved
     cutoffs of the markers before it; `web_state.json` keeps those cutoffs
-    (`pruned_before`) to flag markers to check again. logTransform is not
-    interactive and runs after cycleCorrelation, or at start-up.
+    (`pruned_before`) to flag markers to check again. logTransform and PCA
+    are not interactive and run after cycleCorrelation and metaQC, or at
+    start-up (`AUTOMATIC` in `session.py`).
   - metaQC (`clusters.py`, `static/clusters.js`) is optional: the config
     decides, unless the user switches it on or off in the browser
     (`clustering_on` in `web_state.json`; the config is never changed). The
@@ -107,6 +109,17 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
     module itself with the saved settings. `QCData.parquet` and the
     embeddings are deleted and rebuilt when checkpoints or settings change,
     which the napari module does not do.
+  - setContrast (`contrast.py`): levels are edited in the image's own units
+    and saved as whole numbers unless the image is floating point.
+  - gating (`gates.py`, `static/celltypes.js`) is optional like metaQC
+    (`gating_on` in `web_state.json`). A gate is saved per marker and sample
+    in the report, as napari does; positive means above the gate, not at it.
+    Cell types come from `classes` in the config until some are saved in the
+    browser (`classes` in `web_state.json`); they are used until the config's
+    own change. Preview and result share `expand_classes`, `class_members`
+    and `apply_gates` with the module. As upstream, the module ignores
+    `channelExclusionsGating`, so every marker needs a gate.
+  - `state()` runs often: use `sample_names()` there, not `_step_cells()`.
   - Hotkeys: put the letter in `aria-keyshortcuts` on a button or checkbox;
     `app.js` clicks it and the CSS shows the letter on buttons.
   - `fromPercentile` in `app.js` repeats numpy's percentile arithmetic so
@@ -158,8 +171,9 @@ Helpers added by this fork (prefer them over re-implementing):
   the example dataset to use). Output identical to the pipeline; not yet
   used by a human.
 - MCMICRO-layout inputs were not exercised (code kept as upstream).
-- `gating` with real gates and `curateThumbnails` output were not compared
-  against upstream (thumbnails only checked to run).
+- `gating` with gates and classes was compared with the code before the web
+  split (identical), but not yet on biologically chosen gates.
+  `curateThumbnails` output was only checked to run.
 - Not yet profiled for memory: PCA, gating, clustering, clustermap,
   frequencyStats, and selectROIs' plotting stage (its remaining peak).
 - Threads (only `cylinter/web` has them) must hold `utils.TIFF_LOCK` while

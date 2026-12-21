@@ -29,14 +29,17 @@ from ..modules.cycleCorrelation import (
     find_dna_cycles, melt_last_ratio
 )
 from ..modules.intensityFilter import apply_intensity_cutoffs, intensityFilter
+from ..modules.gating import gating
 from ..modules.logTransform import logTransform
 from ..modules.metaQC import metaQC
+from ..modules.PCA import PCA
 from ..modules.pruneOutliers import (
     apply_pruning, plot_facets, pruneOutliers
 )
 from ..modules.selectROIs import (
     GlobalState, apply_roi_selections, artifact_polygons, selectROIs
 )
+from ..modules.setContrast import setContrast
 from ..pipeline import save_checkpoint
 from ..utils import (
     TIFF_LOCK,
@@ -48,12 +51,14 @@ from ..utils import (
 from . import regions
 from .cache import once_per_key
 from .clusters import Clusters
+from .contrast import Contrast
+from .gates import Gates
 from .regions import ArtifactFiles, Draft, Selection, UserError
 
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 512
-NEXT_MODULE = 'PCA'  # where the regular pipeline takes over
+NEXT_MODULE = 'clustering'  # where the regular pipeline takes over
 AUTOMATED = 'Automated ROI Selections (neg.)'
 
 
@@ -62,7 +67,8 @@ class Step:
     module: Callable
     label: str
     input_module: str
-    kind: str = 'cutoffs'  # or 'regions', 'percentiles' or 'clusters'
+    kind: str = 'cutoffs'  # or 'regions', 'percentiles', 'clusters',
+                           # 'contrast' or 'gates'
     axis_label: str = ''
     bins_setting: str = ''
 
@@ -82,7 +88,12 @@ STEPS = OrderedDict((step.name, step) for step in (
          bins_setting='numBinsCorrelation'),
     Step(pruneOutliers, 'Outliers', 'logTransform', kind='percentiles'),
     Step(metaQC, 'Cluster check', 'pruneOutliers', kind='clusters'),
+    Step(setContrast, 'Contrast', 'PCA', kind='contrast'),
+    Step(gating, 'Gating', 'setContrast', kind='gates'),
 ))
+
+# modules without choices: {module: the one before it}
+AUTOMATIC = {logTransform: 'cycleCorrelation', PCA: 'metaQC'}
 
 
 @dataclass(frozen=True)
@@ -135,6 +146,8 @@ class Session:
         self.roi_key = ('Manual ROI Selections (neg.)' if config.delintMode
                         else 'Manual ROI Selections (pos.)')
         self.clusters = Clusters(self)
+        self.contrast = Contrast(self)
+        self.gates = Gates(self)
 
     def import_cells(self):
         """Run aggregateData (not interactive) if nothing has been run yet."""
@@ -145,14 +158,15 @@ class Session:
         save_checkpoint(aggregateData(None, self.config, self.config),
                         self.config, aggregateData)
 
-    def transform_cells(self):
-        """Run logTransform (not interactive) if its output is out of date."""
-        source = self._mtime('cycleCorrelation')
-        if source and (self._mtime('logTransform') or 0) < source:
-            logger.info('Log-transforming marker intensities')
-            data = pd.read_parquet(self.checkpoint('cycleCorrelation'))
-            save_checkpoint(logTransform(data, self.config, self.config),
-                            self.config, logTransform)
+    def run_automatic(self, module):
+        """Run a module that has no choices, if its output is out of date."""
+        before = AUTOMATIC[module]
+        source = self._mtime(before)
+        if source and (self._mtime(module.__name__) or 0) < source:
+            logger.info('Running %s', module.__name__)
+            data = pd.read_parquet(self.checkpoint(before))
+            save_checkpoint(module(data, self.config, self.config),
+                            self.config, module)
 
     # ---------------------------------------------------------------- files
 
@@ -229,7 +243,7 @@ class Session:
         with np.errstate(divide='ignore', invalid='ignore'):
             return np.log(cells.raw)
 
-    def _step_cells(self, step_name):
+    def input_mtime(self, step_name):
         step = STEPS[step_name]
         mtime = self._mtime(step.input_module)
         if mtime is None:
@@ -237,7 +251,22 @@ class Session:
                 f'The {step.input_module} checkpoint does not exist yet. '
                 f'Run that step first.'
             )
+        return mtime
+
+    def _step_cells(self, step_name):
+        mtime = self.input_mtime(step_name)
         return self._cells(step_name, mtime), mtime
+
+    @once_per_key(maxsize=32)
+    def _names(self, module_name, mtime):
+        samples = pd.read_parquet(
+            self.checkpoint(module_name), columns=['Sample'])['Sample']
+        return natsorted(map(str, samples.unique()))
+
+    def sample_names(self, step_name):
+        """Samples with cells in this step; much faster than _step_cells()."""
+        return self._names(STEPS[step_name].input_module,
+                           self.input_mtime(step_name))
 
     def _sample_cells(self, step_name, sample):
         cells, mtime = self._step_cells(step_name)
@@ -353,7 +382,7 @@ class Session:
         """(table rows, values) of the cells that the marker's cutoffs see."""
         if marker not in self.abx_channels:
             raise UserError(f'Unknown marker {marker}.')
-        mtime = self._step_cells('pruneOutliers')[1]
+        mtime = self.input_mtime('pruneOutliers')
         choices = self._choices('pruneOutliers', self.abx_channels)
         rows = self._unpack(
             self._survivors(self._pruned_before(marker, choices), mtime),
@@ -374,8 +403,11 @@ class Session:
                 table['Area'].to_numpy('<f4').tobytes())
 
     def facets(self, marker, columns=96, rows=28):
+        return self.small_plots(*self._marker_cells(marker), columns, rows)
+
+    @staticmethod
+    def small_plots(table, values, columns=96, rows=28):
         """Small signal vs. area plots, on one signal axis, for all samples."""
-        table, values = self._marker_cells(marker)
         if not len(values):
             return {'range': [0, 1], 'columns': columns, 'samples': []}
         low, high = float(np.nanmin(values)), float(np.nanmax(values))
@@ -472,7 +504,7 @@ class Session:
             except (KeyError, TypeError, ValueError):
                 pass
         return {'levels': [list(level.shape) for level in levels],
-                'contrast': contrast}
+                'contrast': contrast, 'offset': offset, 'factor': factor}
 
     def tile(self, sample, layer, level, row, col):
         levels, offset, factor, _ = self._open_layer(sample, layer)
@@ -498,6 +530,8 @@ class Session:
                     for s in samples}
         if STEPS[step_name].kind == 'clusters':
             return {step_name: self.clusters.choices(report)}
+        if STEPS[step_name].kind == 'gates':
+            return self.gates.choices(report)
         saved = report.get(step_name) or {}
         choices = {}
         for sample in samples:
@@ -509,19 +543,24 @@ class Session:
         return choices
 
     def _samples(self, step_name):
-        cells, _ = self._step_cells(step_name)
         if STEPS[step_name].kind == 'regions':
             return [str(s) for s in self.config.samplesForROISelection]
         if STEPS[step_name].kind == 'percentiles':
             return list(self.abx_channels)
         if STEPS[step_name].kind == 'clusters':
             return [step_name]  # one set of choices for all samples
-        return natsorted(cells)
+        if STEPS[step_name].kind == 'contrast':
+            return list(self.contrast.channels)
+        if STEPS[step_name].kind == 'gates':
+            return self.gates.items()
+        return self.sample_names(step_name)
 
     def _is_reviewed(self, step_name, samples, choices):
         """{sample: whether its choices have been saved}"""
         if STEPS[step_name].kind == 'clusters':
             return {step_name: self.clusters.is_saved(choices[step_name])}
+        if STEPS[step_name].kind == 'gates':
+            return self.gates.is_saved(choices)
         if STEPS[step_name].kind != 'regions':
             return {s: choices[s] is not None for s in samples}
         # "no regions needed" leaves no trace in the QC report, so reviewed
@@ -586,9 +625,12 @@ class Session:
 
     def _write_report(self, report, step_name):
         order = None
-        if STEPS[step_name].kind == 'percentiles':
+        if STEPS[step_name].kind in ('percentiles', 'contrast', 'gates'):
+            order = (self.gates.report_order()
+                     if STEPS[step_name].kind == 'gates'
+                     else self._samples(step_name))
             # markers that have since been excluded go last
-            order = list(dict.fromkeys([*self.abx_channels, *report[step_name]]))
+            order = list(dict.fromkeys([*order, *report[step_name]]))
         report = sort_qc_report(report, module=step_name, order=order)
         self._replace_file(self.report_path, yaml.dump(
             report, sort_keys=False, allow_unicode=False
@@ -598,10 +640,11 @@ class Session:
         """Why a step cannot be used, regardless of the steps before it."""
         if self._mtime(step.input_module) is None:
             return f'The {step.input_module} checkpoint is missing.'
-        if (step.input_module == 'logTransform' and
-                self._mtime('logTransform') < self._mtime('cycleCorrelation')):
-            return ('The logTransform checkpoint is older than the '
-                    'cycleCorrelation one. Restart CyLinter to update it.')
+        for module, before in AUTOMATIC.items():
+            if (step.input_module == module.__name__ and
+                    self._mtime(module.__name__) < (self._mtime(before) or 0)):
+                return (f'The {module.__name__} checkpoint is older than the '
+                        f'{before} one. Restart CyLinter to update it.')
         if step.kind == 'clusters' and self.clusters.missing():
             return ('These checkpoints are missing: '
                     + ', '.join(self.clusters.missing()))
@@ -613,7 +656,7 @@ class Session:
                         f'{config.artifactDetectionMethod} method is only '
                         'available in napari.')
             absent = [s for s in self._samples(step.name)
-                      if s not in self._step_cells(step.name)[0]]
+                      if s not in self.sample_names(step.name)]
             if absent:
                 return ('samplesForROISelection lists samples without '
                         'cells: ' + ', '.join(absent))
@@ -652,7 +695,6 @@ class Session:
                     if self._mtime(step.name) is None:
                         blocked = info['reason']
                     continue
-                cells, _ = self._step_cells(step.name)
                 samples = self._samples(step.name)
                 choices = self._choices(step.name, samples)
                 reviewed = self._is_reviewed(step.name, samples, choices)
@@ -661,7 +703,7 @@ class Session:
                 if step.name == 'cycleCorrelation':
                     names = [layer['marker'] for layer in info['layers']]
                     info['axis'] = f'log10 ({names[0]} / {names[-1]})'
-                info['samples'] = natsorted(cells)
+                info['samples'] = self.sample_names(step.name)
                 recheck = self._outdated_markers(step, choices)
                 # what is reviewed one by one: samples, or markers
                 info['items'] = [{
@@ -672,6 +714,14 @@ class Session:
                 } for s in samples]
                 if step.kind == 'clusters':
                     info['clustering'] = self.clusters.describe()
+                if step.kind == 'gates':
+                    info['gating'] = self.gates.describe()
+                    if info['gating']['on']:  # some may be left out
+                        info['samples'] = info['gating']['samples']
+                if step.kind == 'contrast':
+                    shown = self.contrast.samples(self._mtime('PCA'))
+                    for entry in info['items']:
+                        entry['sample'] = shown[entry['name']]
                 if info['status'] != 'done':
                     blocked = f'Apply {step.label.lower()} first.'
             return {
@@ -902,7 +952,8 @@ class Session:
     def start_clustering(self):
         with self.lock:
             self._check_idle()
-            step = self.state()['steps'][-1]
+            step = next(
+                s for s in self.state()['steps'] if s['name'] == 'metaQC')
             if step['status'] == 'locked':
                 raise UserError(step['reason'])
             self._start('cluster', self.clusters.prepare)
@@ -939,7 +990,7 @@ class Session:
         with self.lock:
             self._save_record(step_name, source, choices)
         if step_name == 'cycleCorrelation':
-            self.transform_cells()
+            self.run_automatic(logTransform)
         if step.kind == 'percentiles':  # slow, so only once the data are safe
             after = len(data)
             del data
@@ -948,8 +999,24 @@ class Session:
         if step.kind == 'clusters':
             self._note('Saving plots…')
             self.clusters.plot(report)
-            return {'before': before, 'after': len(data),
-                    **self.clusters.outcome()}
+            result = {'before': before, 'after': len(data),
+                      **self.clusters.outcome()}
+            del data
+            self._note('Saving PCA plots…')
+            try:
+                self.run_automatic(PCA)
+            except Exception as e:  # what was applied is safe
+                logger.exception('PCA failed')
+                result['warning'] = (
+                    f'PCA, which runs next, failed: {e}. '
+                    'See the terminal for details.')
+            return result
+        if step.kind == 'gates':
+            result = {'before': before, 'after': len(data),
+                      **self.gates.outcome(data)}
+            del data
+            self.gates.plot(report)
+            return result
         return {'before': before, 'after': len(data)}
 
     def _run_filter(self, step_name, data, report):
@@ -984,6 +1051,11 @@ class Session:
                 data, config, report, markers, samples, folder('area'))
         if step_name == 'metaQC':
             return self.clusters.apply(data, report)
+        if step_name == 'setContrast':  # only changes how images are shown
+            return reorganize_dfcolumns(
+                data, markers, config.dimensionEmbedding, config)
+        if step_name == 'gating':
+            return self.gates.apply(data, report)
         if step_name == 'pruneOutliers':
             return apply_pruning(
                 data, config, report, markers, self.abx_channels,

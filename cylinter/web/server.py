@@ -14,6 +14,8 @@ from urllib.parse import unquote, urlsplit
 import matplotlib
 
 from ..config import Config
+from ..modules.logTransform import logTransform
+from ..modules.PCA import PCA
 from .regions import UserError
 from .session import STEPS, Session
 
@@ -30,6 +32,7 @@ STATIC_FILES = {
     'app.js': ('app.js', 'text/javascript; charset=utf-8'),
     'viewer.js': ('viewer.js', 'text/javascript; charset=utf-8'),
     'regions.js': ('regions.js', 'text/javascript; charset=utf-8'),
+    'celltypes.js': ('celltypes.js', 'text/javascript; charset=utf-8'),
     'clusters.js': ('clusters.js', 'text/javascript; charset=utf-8'),
     'histogram.js': ('histogram.js', 'text/javascript; charset=utf-8'),
 }
@@ -103,6 +106,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(session.facets(parts[2]))
         if parts[:2] == ['api', 'clusters'] and len(parts) in (3, 4):
             return self._get_clusters(session.clusters, *parts[2:])
+        if parts[:2] == ['api', 'contrast'] and len(parts) == 5:
+            what, channel, sample = parts[2:]
+            if what in ('pixels', 'thumbnail'):
+                return self._send(
+                    getattr(session.contrast, what)(channel, sample))
+        if parts[:2] == ['api', 'gates'] and len(parts) in (4, 5):
+            what, *names = parts[2:]
+            if what == 'cells' and len(names) == 2:
+                return self._send(session.gates.cells(*names))
+            if what == 'facets' and len(names) == 1:
+                return self._json(session.gates.facets(*names))
+            if what == 'patterns' and len(names) == 1:
+                return self._send(session.gates.sample_patterns(*names))
         if parts[:2] == ['api', 'layer'] and len(parts) == 4:
             return self._json(session.layer(*parts[2:]))
         if parts[:2] == ['api', 'regions'] and len(parts) == 3:
@@ -152,6 +168,18 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ['api', 'clusters', 'settings']:
             self.session.clusters.save(
                 body.get('size'), body.get('clean'), body.get('noisy'))
+        elif len(parts) == 3 and parts[:2] == ['api', 'contrast']:
+            self.session.contrast.save(
+                parts[2], body.get('lower'), body.get('upper'))
+        elif parts == ['api', 'gates', 'switch']:
+            self.session.gates.switch(body.get('on'))
+        elif parts == ['api', 'gates', 'preview']:  # changes nothing
+            return self._json(self.session.gates.preview(body.get('classes')))
+        elif parts == ['api', 'gates', 'classes']:
+            self.session.gates.save_classes(body.get('classes'))
+        elif len(parts) == 5 and parts[:3] == ['api', 'gates', 'save']:
+            self.session.gates.save(
+                parts[3], parts[4], body.get('gate'), body.get('rest') is True)
         else:
             return self._json({'error': 'Not found.'}, 404)
         self._json(self.session.state())
@@ -194,7 +222,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='cylinter-web',
         description='Run the first CyLinter steps, from region selection to '
-                    'metaQC, in a browser.'
+                    'gating, in a browser.'
     )
     parser.add_argument('config', type=pathlib.Path,
                         help='Path to the configuration YAML file')
@@ -209,7 +237,8 @@ def main(argv=None):
     config_path = args.config.resolve()
     session = Session(Config.from_path(config_path), config_path)
     session.import_cells()
-    session.transform_cells()
+    session.run_automatic(logTransform)
+    session.run_automatic(PCA)
     try:
         server = make_server(session, args.port)
     except OSError as e:

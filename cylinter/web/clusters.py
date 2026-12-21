@@ -52,6 +52,10 @@ class ModuleLog(logging.Handler):
             self.reason = text[len('Aborting; '):]
         elif text.startswith('Working on data chunk '):
             self.note('Clustering part ' + text[len('Working on data chunk '):])
+        elif text.startswith('Applying gates to sample '):
+            self.note(f'{text}…')
+        elif ' Boolean vectors with >= ' in text:  # typing and plots follow
+            self.note('Assigning cell types and saving plots…')
 
 
 class Clusters:
