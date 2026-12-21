@@ -1,3 +1,4 @@
+import { Clusters } from './clusters.js';
 import { Histogram, LOW } from './histogram.js';
 import { Regions } from './regions.js';
 import { Viewer } from './viewer.js';
@@ -77,6 +78,7 @@ function element(tag, properties = {}, ...children) {
 const stepInfo = (name = step) => state.steps.find(s => s.name === name);
 const itemInfo = () => stepInfo()?.items.find(s => s.name === item);
 const onRegions = () => stepInfo()?.kind === 'regions';
+const onClusters = () => stepInfo()?.kind === 'clusters';
 const byPercentile = () => stepInfo()?.kind === 'percentiles';
 const draftKey = (name, inStep = step) => JSON.stringify([inStep, name]);
 const running = () => state.job?.status === 'running';
@@ -84,8 +86,9 @@ const running = () => state.job?.status === 'running';
 function isEdited(s, inStep = step) {
   const draft = drafts.get(draftKey(s.name, inStep));
   return s.edited ||
-    (!!draft && !(s.cutoffs && draft[0] === s.cutoffs[0] && draft[1] === s.cutoffs[1]));
+    (!!draft && !same(draft, s.cutoffs));
 }
+const same = (a, b) => Array.isArray(a) && Array.isArray(b) && a.every((v, i) => v === b[i]);
 const isFinished = s => s.saved && !isEdited(s);
 
 function renderNavigation() {
@@ -99,7 +102,14 @@ function renderNavigation() {
   }));
 
   $('items-title').textContent = byPercentile() ? 'Markers, in order' : 'Samples';
-  $('items').replaceChildren(...(stepInfo()?.items || []).map(s => {
+  // the cluster check has one set of choices, but any sample can be looked at
+  const items = onClusters() ? stepInfo().samples.map(name => ({ name })) : stepInfo()?.items || [];
+  $('items').replaceChildren(...items.map(s => {
+    if (onClusters()) {
+      const button = element('button', { onclick: () => open(step, item, s.name) }, element('span', { textContent: s.name }));
+      if (s.name === sample) button.setAttribute('aria-current', 'true');
+      return element('li', {}, button);
+    }
     const note = isEdited(s) ? 'Not saved' : !s.saved ? 'To review' : s.recheck ? 'Check again' : 'Saved';
     const button = element('button', {
       onclick: () => open(step, s.name, byPercentile() ? sample : s.name),
@@ -120,28 +130,31 @@ function renderActions() {
   $('apply').textContent = applying ? 'Applying…' : info ? `Apply ${info.label.toLowerCase()}` : 'Apply';
   $('apply').classList.toggle('primary', info?.status !== 'done');
   $('apply').title = left ? `${left} still to save` : '';
-  $('save').textContent = onRegions() ? 'Save regions' : 'Save cutoffs';
+  if (info?.clustering && !info.clustering.on && !applying) $('apply').textContent = 'Skip cluster check';
+  $('save').textContent = onRegions() ? 'Save regions' : onClusters() ? 'Save settings' : 'Save cutoffs';
   $('save').disabled = busy || !cells || !(onRegions() ? selection : chosen);
   $('undo').disabled = busy || !(onRegions() ? selection?.canUndo : undo.length);
   $('suggest').disabled = !cells || !suggested;
-  $('suggest').textContent = byPercentile() ? 'Keep all' : 'Use suggested';
-  $('suggest').title = byPercentile() ? '' : 'Use the cutoffs suggested by the mixture model';
+  $('suggest').textContent = byPercentile() ? 'Keep all' : onClusters() ? 'Reset' : 'Use suggested';
+  $('suggest').title = onClusters() ? 'Go back to the starting settings' : byPercentile() ? '' : 'Use the cutoffs suggested by the mixture model';
   for (const [id, name] of [['lower', 'Lower'], ['upper', 'Upper']]) {
-    $(id).previousElementSibling.textContent = `${name} ${byPercentile() ? 'percentile' : 'cutoff'}`;
+    $(id).previousElementSibling.textContent = onClusters()
+      ? (id === 'lower' ? 'Keep above, %' : 'Remove below, %') : `${name} ${byPercentile() ? 'percentile' : 'cutoff'}`;
   }
   $('lower').disabled = $('upper').disabled = !cells;
+  $('cluster-size').disabled = !chosen;
   if (onRegions()) renderRegions();
 }
 
 function openStep(name) {
   const { items, samples, kind } = stepInfo(name);
   const firstOpen = (items.find(s => !s.saved) || items[0])?.name || null;
-  if (kind === 'percentiles') {
+  if (kind === 'percentiles' || kind === 'clusters') {
     open(name, name === step ? item : firstOpen, samples.includes(sample) ? sample : samples[0]);
     return;
   }
-  const same = name !== step && items.every(s => s.saved) && items.some(s => s.name === sample);
-  const next = same ? sample : firstOpen;
+  const stay = name !== step && items.every(s => s.saved) && items.some(s => s.name === sample);
+  const next = stay ? sample : firstOpen;
   open(name, next, next);
 }
 
@@ -156,6 +169,11 @@ async function open(newStep, newItem, newSample) {
   $('facets-section').hidden = !pruning;
   if (pruning && item) marker = item;
   const drawing = onRegions();
+  const clustering = onClusters();
+  for (const id of ['cluster-chart', 'cluster-size-row']) $(id).hidden = !clustering;
+  for (const id of ['map', 'colors-section', 'cluster-setup']) $(id).hidden = true;  // until loaded
+  $('histogram').hidden = clustering;
+  document.body.classList.remove('clusters', 'setup');
   document.body.classList.toggle('regions', drawing);
   $('regions').hidden = !drawing;
   $('plot').hidden = drawing;
@@ -167,6 +185,7 @@ async function open(newStep, newItem, newSample) {
   regions.setTool('move');
   applySettings();
   viewer.setPoints(new Float32Array(), new Float64Array(), 0, [0, 1]);
+  clusters.here = null;
   histogram.draw();
   $('lower').value = $('upper').value = '';
   $('counts').textContent = item && sample ? 'Loading cells…' : pruning ? 'There are no markers to prune, so this step keeps every cell.' : 'No samples are listed in samplesForROISelection, so this step keeps every cell.';
@@ -183,6 +202,12 @@ async function open(newStep, newItem, newSample) {
     showImageControls(newImage);
   })();
   if (pruning && !newLayers) showMarker(item);
+  if (clustering) {
+    for (const result of await Promise.allSettled([image, openClusters(token)])) {
+      if (result.status === 'rejected' && current()) { fail(result.reason); break; }
+    }
+    return;
+  }
 
   const data = Promise.all([
     request(pruning ? url('outliers', item, sample) : url('cells', step, sample)).then(r => r.arrayBuffer()),
@@ -270,6 +295,7 @@ function toPercentile(value, side) {
 }
 
 function setCutoffs(cutoffs, isEdit = true) {
+  if (onClusters()) { setClusters(cutoffs, isEdit); return; }
   chosen = cutoffs;
   if (isEdit) {
     if (cutoffs) drafts.set(draftKey(item), cutoffs); else drafts.delete(draftKey(item));
@@ -310,6 +336,16 @@ for (const [index, id] of ['lower', 'upper'].entries()) {
     const value = $(id).valueAsNumber, now = chosen || suggested;
     if (!cells || !now) return;
     const next = [...now];
+    if (onClusters()) {  // [size, clean, noisy]; both fields say how much was kept before
+      if (Number.isFinite(value)) next[index + 1] = +(index ? 1 - value / 100 : value / 100).toFixed(4);
+      if (next.slice(1).every(v => v >= 0 && v <= 1) && next[1] >= +(1 - next[2]).toFixed(4)) {
+        say(); remember(); setCutoffs(next);
+      } else {
+        fail(new Error('Use percentages from 0 to 100. “Keep above” must not be lower than “Remove below”.'));
+        setCutoffs(chosen, false);
+      }
+      return;
+    }
     if (Number.isFinite(value)) next[index] = value;
     const problem = byPercentile()
       ? !(next[0] >= 0 && next[0] < next[1] && next[1] <= 100) && 'Percentiles must be between 0 and 100, and the lower one must be below the upper one.'
@@ -359,19 +395,20 @@ addEventListener('keydown', e => {
   // a held key must not save one sample after another
   if (e.defaultPrevented || e.repeat || e.metaKey || e.ctrlKey || e.altKey || pointerDown || !state) return;
   const field = e.target.closest('select, input[type=number], input[type=range]');
-  const letter = /^[a-z]$/i.test(e.key);
-  if (field && (field.matches('select') || !letter)) return;  // digits and arrows belong to the field
+  const letter = /^[a-z1-9]$/i.test(e.key);
+  if (field && (field.matches('select') || !/^[a-z]$/i.test(e.key))) return;  // digits and arrows belong to the field
   let act = null;
   if (letter) {
     const target = [...document.querySelectorAll(`[aria-keyshortcuts="${e.key.toUpperCase()}"]`)]
       .find(t => t.getClientRects().length && !t.disabled);
     if (target) act = () => { if (field) field.blur(); target.click(); };  // blur commits a typed number
   } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-    const items = stepInfo()?.items || [];
-    const next = items[items.findIndex(s => s.name === item) + (e.key === 'ArrowUp' ? -1 : 1)];
+    // the cluster check lists samples, although it has a single item
+    const names = onClusters() ? stepInfo().samples : (stepInfo()?.items || []).map(s => s.name);
+    const next = names[names.indexOf(onClusters() ? sample : item) + (e.key === 'ArrowUp' ? -1 : 1)];
     if (next) {
       act = () => {
-        open(step, next.name, byPercentile() ? sample : next.name);
+        open(step, onClusters() ? item : next, byPercentile() ? sample : next);
         document.querySelector('#items [aria-current]')?.scrollIntoView({ block: 'nearest' });
       };
     }
@@ -380,6 +417,7 @@ addEventListener('keydown', e => {
     const next = samples[samples.indexOf(sample) + (e.key === 'ArrowLeft' ? -1 : 1)];
     if (next) act = () => open(step, item, next);
   } else if ('+=-'.includes(e.key)) act = () => $(e.key === '-' ? 'zoom-out' : 'zoom-in').click();
+  else if (e.key === 'Escape' && onClusters() && clusters.selected) act = () => clusters.selectCluster(null);
   if (!act) return;
   e.preventDefault();
   if (regions.draft && !/^[fkxo+=-]$/i.test(e.key)) say(UNFINISHED);
@@ -396,12 +434,15 @@ $('cutoffs').addEventListener('submit', async e => {
     if (onRegions()) {
       await editRegions({ action: 'save' });
       if (itemInfo()?.edited || !itemInfo()?.saved) return;  // the error is on screen
+    } else if (onClusters()) {
+      state = await post(['clusters', 'settings'], { size: cutoffs[0], clean: cutoffs[1], noisy: cutoffs[2] });
+      if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
     } else {
       state = await post(['cutoffs', savedStep, savedItem], { lower: cutoffs[0], upper: cutoffs[1] });
       const key = draftKey(savedItem, savedStep), draft = drafts.get(key);
-      if (draft && draft[0] === cutoffs[0] && draft[1] === cutoffs[1]) drafts.delete(key);
+      if (same(draft, cutoffs)) drafts.delete(key);
     }
-    say(`Saved ${savedItem}.`);
+    say(savedStep === 'metaQC' ? 'Saved.' : `Saved ${savedItem}.`);
     renderNavigation();
     if (step !== savedStep || item !== savedItem) return;
     const { items } = stepInfo(), here = items.findIndex(s => s.name === item);
@@ -413,6 +454,162 @@ $('cutoffs').addEventListener('submit', async e => {
     renderActions();
   }
 });
+
+// ------------------------------------------------------------- cluster check
+
+const clusters = new Clusters({
+  map: $('map-view'), overlay: $('map-overlay'), chart: $('cluster-chart'), tissue: viewer,
+  onStart: () => remember(),
+  onCutoffs: ([clean, noisy]) => setCutoffs([chosen[0], clean, noisy]),
+  onSelect: () => renderColors(),
+});
+let clustersFor = '';    // version of the cells that are loaded
+let labelsFor = null;    // the cluster size that they were clustered with
+let clusterRequest = 0;
+
+async function openClusters(token) {
+  const info = stepInfo().clustering;
+  if (!info.on || info.nothing || !info.version) { showClusterSetup(info); return; }
+  $('counts').textContent = 'Loading cells…';
+  if (clustersFor !== info.version) {
+    const [about, buffer] = await Promise.all([
+      getJSON('clusters', 'info'), request(url('clusters', 'cells')).then(r => r.arrayBuffer()),
+    ]);
+    if (token !== loading) return;
+    document.body.classList.add('clusters');
+    $('map').hidden = false;
+    clusters.load(about, buffer, Object.fromEntries(state.steps.map(s => [s.name, s.label])));
+    [clustersFor, labelsFor] = [info.version, null];
+    request(url('clusters', 'markers')).then(r => r.arrayBuffer()).then(markers => {
+      if (clustersFor === about.version) { clusters.setMarkers(markers); }
+    }).catch(fail);
+  }
+  document.body.classList.add('clusters');
+  $('map').hidden = $('colors-section').hidden = false;
+  clusters.showSample(sample);
+  suggested = [Math.min(200, Math.max(5, Math.round(clusters.info.cells / 50))), 1, 1];
+  setCutoffs(drafts.get(draftKey(item)) || itemInfo().cutoffs || suggested, false);
+}
+
+function showClusterSetup(info) {
+  const task = (action, body) => async () => {
+    try {
+      state = await post(['clusters', action], body);
+      if (action === 'start') { renderNavigation(); await followJob(); }
+      if (step === 'metaQC') open(step, item, sample);
+    } catch (error) {
+      fail(error);
+      renderNavigation();
+    }
+  };
+  const button = (textContent, onclick, className = '') => element('button', { textContent, onclick, className, disabled: running() });
+  const box = $('cluster-setup');
+  box.hidden = false;
+  document.body.classList.add('setup');
+  $('counts').textContent = '';
+  viewer.setPoints(new Float32Array(), new Float64Array(), 0, [0, 1]);
+  const text = (title, ...lines) => [element('h2', { textContent: title }), ...lines.map(t => element('p', { textContent: t }))];
+  if (info.nothing) {
+    box.replaceChildren(...text('Nothing to check', 'The earlier steps removed no cells, so none can be restored. Apply this step to continue.'));
+  } else if (!info.on) {
+    box.replaceChildren(...text('Check the earlier steps by clustering',
+      'This optional step groups kept and removed cells by their markers. You can then restore cells that were removed by mistake, and remove kept cells that look like artifacts.',
+      info.inConfig ? 'You chose to skip it.' : 'It is turned off in your config file (metaQC). Turning it on here does not change that file.'),
+    element('div', {}, button('Turn on', task('switch', { on: true }), 'primary')));
+  } else {
+    box.replaceChildren(...text('Group cells by their markers',
+      info.chunks > 1
+        ? `You choose the settings on ${number(info.first)} of ${number(info.total)} cells, picked at random. Applying the step uses them for all ${info.chunks} parts of the data.`
+        : `All ${number(info.total)} cells, kept and removed, are grouped together.`,
+      'This can take from seconds to many minutes, depending on the number of cells.'),
+    element('div', {}, button('Group cells', task('start'), 'primary'), button('Skip this step', task('switch', { on: false }))));
+  }
+}
+$('skip-clusters').onclick = async () => {
+  try {
+    state = await post(['clusters', 'switch'], { on: false });
+    open(step, item, sample);
+  } catch (error) { fail(error); }
+};
+
+async function setClusters(settings, isEdit) {
+  chosen = settings;
+  if (isEdit) drafts.set(draftKey(item), settings);
+  const [size, clean, noisy] = settings, fields = {
+    'cluster-size': size, lower: +(100 * clean).toFixed(2), upper: +(100 - 100 * noisy).toFixed(2),
+  };
+  for (const [id, value] of Object.entries(fields)) if (document.activeElement !== $(id)) $(id).value = value;
+  if (labelsFor !== size) {
+    const mine = ++clusterRequest, token = loading;
+    cells = null;  // nothing to save until the clusters are on screen
+    $('counts').textContent = 'Clustering…';
+    renderNavigation();
+    try {
+      const [labels, names] = await Promise.all([
+        request(url('clusters', 'labels', size)).then(r => r.arrayBuffer()), getJSON('clusters', 'names', size),
+      ]);
+      if (mine !== clusterRequest || token !== loading) return;
+      clusters.setLabels(labels, names);
+      labelsFor = size;
+    } catch (error) {
+      if (mine === clusterRequest && token === loading) { $('counts').textContent = ''; fail(error); }
+      return;
+    }
+    setClusters(chosen, false);  // the cutoffs may have moved meanwhile
+    return;
+  }
+  clusterRequest++;
+  const [kept, , restored, dropped] = clusters.setCutoffs(clean, noisy);
+  const found = clusters.clusters.filter(c => c.id >= 0).length;
+  cells = found ? { values: [], valid: 0 } : null;  // the module stops if there are no clusters
+  $('counts').replaceChildren(...(found ? [
+    `${number(restored)} cells restored, ${number(dropped)} newly removed`,
+    element('small', { textContent: `${number(kept + restored)} of ${number(clusters.info.cells)} kept, in ${found} cluster${found > 1 ? 's' : ''}` }),
+  ] : ['No clusters found', element('small', { textContent: 'Try a smaller cluster size.' })]));
+  renderColors();
+  if (isEdit) renderNavigation(); else renderActions();
+}
+
+$('cluster-size').addEventListener('change', () => {
+  const size = $('cluster-size').valueAsNumber, most = clusters.info.cells;
+  if (!Number.isInteger(size) || size < 2 || size > most) {
+    fail(new Error(`The smallest cluster must be a whole number from 2 to ${number(most)}.`));
+    $('cluster-size').value = chosen[0];
+    return;
+  }
+  say();
+  remember();
+  setCutoffs([size, chosen[1], chosen[2]]);
+});
+
+const COLOR_MODES = { After: 'After', Before: 'Before', Cluster: 'Cluster', Step: 'Removed by', Sample: 'Sample', Marker: 'Marker' };
+$('color-by').append(...Object.entries(COLOR_MODES).map(([mode, textContent], i) => {
+  const button = element('button', {
+    textContent, onclick: () => { clusters.colorBy = mode; button.blur(); clusters.paint(); renderColors(); },
+  });
+  button.dataset.mode = mode;
+  button.setAttribute('aria-keyshortcuts', i + 1);
+  return button;
+}));
+
+function renderColors() {
+  for (const button of $('color-by').children) button.setAttribute('aria-pressed', button.dataset.mode === clusters.colorBy);
+  const legend = clusters.legend().map(([name, color]) => {
+    const dot = element('span', { className: 'swatch' });
+    dot.style.background = color;
+    return element('li', {}, dot, name);
+  });
+  if (clusters.colorBy === 'Marker') {
+    legend.push(element('li', { textContent: clusters.info.channels.includes(clusters.marker)
+      ? `${clusters.marker}: purple is low, yellow is high` : 'Pick a marker under Display' }));
+  }
+  $('legend').replaceChildren(...legend);
+  const picked = clusters.describeSelection();
+  $('selection').textContent = !picked ? 'Drag around cells on the map, or click a cluster, to see only those cells in the image.'
+    : `${picked.cluster === null ? 'Selection' : picked.cluster < 0 ? 'Unclustered' : `Cluster ${picked.cluster}`}: ${number(picked.size)} cells, ` +
+      `${(100 * picked.clean / picked.size).toFixed(1)}% kept before, ${number(picked.inSample)} in ${sample}. ` +
+      `${picked.names.length ? `High in ${picked.names.join(', ')}. ` : ''}Press Esc to clear.`;
+}
 
 // ------------------------------------------------------------------ outliers
 
@@ -602,6 +799,7 @@ $('apply').onclick = async () => {
 
 async function followJob() {
   while (running()) {
+    if (state.job.kind === 'cluster') say(state.job.note || 'Preparing cells…');
     if (state.job.kind === 'apply') say(state.job.note || 'Filtering cells and writing the checkpoint…');
     await new Promise(resolve => setTimeout(resolve, 300));
     state = await getJSON('state');
@@ -614,8 +812,15 @@ async function followJob() {
       : `No artifacts found in ${job.channel}. Raise the sensitivity to look harder.`);
     return;
   }
+  if (job.kind === 'cluster') {
+    if (job.status === 'error') throw new Error(`The cells were not grouped. ${job.message}`);
+    say();
+    return;
+  }
   if (job.status === 'error') throw new Error(`The filter was not applied. ${job.message}`);
-  const summary = `${stepInfo(job.step).label} applied: ${number(job.after)} of ${number(job.before)} cells kept.`;
+  const summary = 'restored' in job
+    ? `Cluster check applied: ${number(job.restored)} cells restored, ${number(job.dropped)} removed, ${number(job.after)} left.`
+    : `${stepInfo(job.step).label} applied: ${number(job.after)} of ${number(job.before)} cells kept.`;
   const next = state.steps[state.steps.findIndex(s => s.name === job.step) + 1];
   if (next) {
     say(summary, element('button', {
@@ -633,10 +838,10 @@ async function followJob() {
 const settings = {
   'show-kept': true, 'show-removed': true, 'point-size': 4, 'point-opacity': 0.7, 'show-outlines': false,
   // where kept cells would hide the tissue that is being judged
-  'show-kept-regions': false, 'show-kept-percentiles': false,
+  'show-kept-regions': false, 'show-kept-percentiles': false, 'show-kept-clusters': true,
 };
 try { Object.assign(settings, JSON.parse(localStorage.cylinter || '{}')); } catch { /* use defaults */ }
-const settingName = id => (id === 'show-kept' && state && (onRegions() || byPercentile())
+const settingName = id => (id === 'show-kept' && state && (onRegions() || byPercentile() || onClusters())
   ? `show-kept-${stepInfo().kind}` : id);
 
 function applySettings() {
@@ -647,6 +852,10 @@ function applySettings() {
   });
   const outlines = viewer.layers.find(l => l.name === 'outlines');
   if (outlines) { outlines.visible = settings['show-outlines']; loadLayer(outlines); }
+  if (state && onClusters()) {
+    clusters.shown = { kept: viewer.style.kept, removed: viewer.style.removed };
+    if (!$('map').hidden) clusters.paintTissue();
+  }
   viewer.draw();
 }
 for (const id of ['show-kept', 'show-removed', 'point-size', 'point-opacity', 'show-outlines']) {
@@ -738,7 +947,8 @@ function showImageControls(newImage) {
   select.value = marker;
   const extraLevels = levels(extra);
   select.onchange = () => {
-    marker = select.value;
+    marker = clusters.marker = select.value;
+    if (onClusters() && !$('map').hidden) { if (clusters.colorBy === 'Marker') clusters.paint(); renderColors(); }
     if (extra.name !== `channel:${marker}`) {
       Object.assign(extra, { name: `channel:${marker}`, info: null, contrast: null, pending: false });
     }
@@ -758,7 +968,7 @@ function showImageControls(newImage) {
   base.forEach(loadLayer);
   if (selection) showSelection().catch(fail);  // it loaded first; add its masks back
 }
-$('fit').onclick = () => viewer.fit();
+$('fit').onclick = () => { viewer.fit(); if (onClusters()) clusters.map.fit(); };
 $('zoom-in').onclick = () => viewer.zoomBy(1.5);
 $('zoom-out').onclick = () => viewer.zoomBy(1 / 1.5);
 

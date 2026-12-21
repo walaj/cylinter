@@ -111,9 +111,30 @@ button[aria-pressed=true]:hover:enabled { background: #fff; }
 #images select { flex: 1; min-width: 0; }
 .swatch { width: 12px; height: 12px; border-radius: 50%; margin-left: auto; }
 
+/* the cluster check: a map of cells beside the tissue image */
+#map, body.clusters #view { width: 50%; }
+#map { position: absolute; left: 0; height: 100%; border-right: 1px solid var(--line); }
+body.clusters #view { left: 50%; }
+body.clusters { grid-template-rows: 52px minmax(0, 1fr) 268px; }
+body.setup { grid-template-rows: 52px minmax(0, 1fr); }
+body.setup footer, body.setup #view-tools, body.setup #scale-bar, body.setup #display { display: none; }
+#map canvas, #cluster-chart { position: absolute; width: 100%; height: 100%; touch-action: none; }
+#map-view { cursor: crosshair; }
+#map-overlay { pointer-events: none; }
+#color-by { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 4px; pointer-events: none; }
+#color-by button { padding: 3px 8px; font-size: 13px; pointer-events: auto; }
+#cluster-setup { position: absolute; inset: 0; display: grid; place-content: center; justify-items: start; gap: 12px; padding: 24px; background: var(--panel); border-left: 1px solid var(--line); }
+#cluster-setup h2 { font-size: 20px; margin: 0; }
+#cluster-setup p { max-width: 58ch; }
+#cluster-setup div { display: flex; gap: 8px; }
+#legend { list-style: none; padding: 0; display: grid; gap: 4px; max-height: 24vh; overflow-y: auto; }
+#legend li { display: flex; align-items: center; gap: 8px; }
+#legend .swatch { margin: 0; flex: none; }
+#selection { color: var(--muted); font-size: 13px; margin: 8px 0; }
+
 @media (max-width: 700px) {
   body { height: auto; overflow: auto; grid-template: auto 60vh auto auto / minmax(0, 1fr); }
-  body.regions { grid-template-rows: auto 60vh auto auto; }
+  body.regions, body.clusters, body.setup { grid-template-rows: auto 60vh auto auto; }
   #regions { flex-wrap: wrap; gap: 16px; }
   header { flex-wrap: wrap; padding: 8px 16px; }
   #steps { height: 48px; }

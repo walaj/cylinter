@@ -48,6 +48,293 @@ from ..utils import (
 logger = logging.getLogger(__name__)
 
 
+# modules that decide which cells metaQC considers clean and noisy
+REDACTION_MODULES = [
+    'aggregateData', 'selectROIs', 'intensityFilter',
+    'areaFilter', 'cycleCorrelation', 'pruneOutliers'
+]
+
+# The functions below are also used by the browser interface (cylinter/web)
+# to preview the first chunk.
+
+
+def build_qc_data(data, self, modules, abx_channels_dna, read_checkpoint):
+    """Combine clean (retained) and noisy (dropped) cells, in random order.
+
+    Returns None if no cells were dropped.
+    """
+
+    # loop over modules to get data redacted by each module (noisy):
+    # rows present after one module but absent after the next. Only
+    # two consecutive checkpoints are in memory at any time, and the
+    # second is read index-only.
+    noisy_parts = []
+    for module_idx in range(len(modules) - 1):
+
+        module, next_module = modules[module_idx:module_idx + 2]
+
+        module_data = read_checkpoint(module)
+        if module_idx == len(modules) - 2:
+            next_index = data.index
+        else:
+            next_index = read_checkpoint(next_module, columns=[]).index
+
+        # isolate redacted data
+        noise = module_data[~module_data.index.isin(next_index)].copy()
+        del module_data
+
+        # if noisy data exists, add a QC stage column
+        if not noise.empty:
+            noise.loc[:, 'Filter'] = next_module
+
+        # if negative ROI selection, include gated cells as noisy
+        # data; if postive ROI selection, don't count them as noisy
+        if self.delintMode or next_module != 'selectROIs':
+            noisy_parts.append(noise)
+        del noise
+
+    # combine noisy data from all modules into a single dataframe
+    noisyData = pd.DataFrame()
+    for noise in noisy_parts:
+        noisyData = pd.concat([noisyData, noise], axis=0)
+    del noisy_parts
+
+    if noisyData.empty:
+        return None
+
+    # create QC_status column for combined noisy data
+    noisyData.loc[:, 'QC_status'] = 'noisy'
+
+    # get raw version (untransformed, not rescaled) of data
+    # from fully-redacted (clean) dataframe
+    cleanDataRaw = read_checkpoint(modules[0])
+    cleanDataRaw = cleanDataRaw[
+        cleanDataRaw.index.isin(data.index)].copy()
+
+    # create QC_status column for selected clean data
+    cleanDataRaw.loc[:, 'QC_status'] = 'clean'
+
+    # append noisyData to cleanDataRaw, row-wise
+    QCData = pd.concat([cleanDataRaw, noisyData], axis=0)
+    del cleanDataRaw, noisyData
+
+    # shuffle QCData row order to randomize cells for clustering chunks
+    QCData = QCData.sample(frac=1.0, random_state=5)
+    QCData.reset_index(drop=True, inplace=True)
+
+    # log-transform QCData
+    QCData.loc[:, abx_channels_dna] += 0.001
+    QCData.loc[:, abx_channels_dna] = np.log10(
+        QCData[abx_channels_dna]
+    )
+
+    # rescale channel signal intensities (0-1) per channel per sample
+    QCData = prune_outliers(
+        QCData, [(channel, 0.0, 100.0) for channel in abx_channels_dna],
+        samples=data['Sample'].unique()
+    )
+
+    return QCData
+
+
+def split_chunks(labels, fraction):
+    """Split row labels into batches of about this fraction of the data."""
+
+    # specify the number of cells in each clustering batch (i.e. chunk)
+    # (this limits clustering time and memory pressure)
+    batch_size = len(labels) * fraction
+
+    # ensure minimun batch size equals the batch_size variable
+    # otherwise cluster all data at once
+    if len(labels) < (batch_size) * 2:
+        num_chunks = 1
+    else:
+        num_chunks = math.ceil(len(labels) / batch_size)
+
+    return np.array_split(labels, num_chunks)
+
+
+def embed_chunk(chunk, self, abx_channels_dna, chunk_dir, position):
+    """Add emb1 and emb2, computed or read from the chunk's directory."""
+
+    # if embedding for current chunk has already been computed
+    # apply emb1 and emb2 to chunk dataframe
+    if os.path.exists(os.path.join(chunk_dir, 'embedding.npy')):
+
+        # recapitulate chunk index at the point of embedding
+        chunk = chunk[~chunk['Sample'].isin(
+            self.samplesToRemoveClusteringQC)]
+        chunk = chunk.sample(
+            frac=1.0, random_state=5)
+
+        logger.info(
+            f'Embedding for chunk {position} already exists; '
+            'appending embedding values to chunk.'
+        )
+
+        embedding = np.load(
+            os.path.join(chunk_dir, 'embedding.npy')
+        )
+        chunk['emb1'] = embedding[:, 0]
+        chunk['emb2'] = embedding[:, 1]
+
+    else:
+        # compute embedding for chunk
+        startTime = datetime.now()
+
+        chunk = chunk[~chunk['Sample'].isin(
+            self.samplesToRemoveClusteringQC)]
+        chunk = chunk.sample(
+            frac=1.0, random_state=5)
+
+        if self.embeddingAlgorithmQC == 'TSNE':
+            logger.info('Computing TSNE embedding...')
+            embedding = TSNE(
+                n_components=2,
+                perplexity=self.perplexityQC,
+                early_exaggeration=self.earlyExaggerationQC,
+                learning_rate=self.learningRateTSNEQC,
+                metric=self.metricQC,
+                random_state=self.randomStateQC,
+                init='pca', n_jobs=-1).fit_transform(
+                    chunk[abx_channels_dna])
+
+        elif self.embeddingAlgorithmQC == 'UMAP':
+            logger.info('Computing UMAP embedding...')
+            embedding = UMAP(
+                n_components=2,
+                n_neighbors=self.nNeighborsQC,
+                learning_rate=self.learningRateUMAPQC,
+                output_metric=self.metricQC,
+                min_dist=self.minDistQC,
+                repulsion_strength=self.repulsionStrengthQC,
+                random_state=3,
+                n_epochs=1000,
+                init='spectral',
+                metric='euclidean',
+                metric_kwds=None,
+                output_metric_kwds=None,
+                n_jobs=-1,
+                low_memory=False,
+                spread=1.0,
+                local_connectivity=1.0,
+                set_op_mix_ratio=1.0,
+                negative_sample_rate=5,
+                transform_queue_size=4.0,
+                a=None,
+                b=None,
+                angular_rp_forest=False,
+                target_n_neighbors=-1,
+                target_metric='categorical',
+                target_metric_kwds=None,
+                target_weight=0.5,
+                transform_seed=42,
+                transform_mode='embedding',
+                force_approximation_algorithm=False,
+                verbose=False,
+                unique=False,
+                densmap=False,
+                dens_lambda=2.0,
+                dens_frac=0.6,
+                dens_var_shift=0.1,
+                disconnection_distance=None,
+                output_dens=False).fit_transform(
+                    chunk[abx_channels_dna])
+
+        logger.info(
+            'Embedding completed in '
+            f'{str(datetime.now() - startTime)}'
+        )
+
+        np.save(os.path.join(chunk_dir, 'embedding'), embedding)
+
+        chunk['emb1'] = embedding[:, 0]
+        chunk['emb2'] = embedding[:, 1]
+
+    return chunk
+
+
+def cluster_chunk(chunk, MCS):
+    """HDBSCAN cluster of each cell; -1 if it belongs to none."""
+
+    clustering = hdbscan.HDBSCAN(
+        min_cluster_size=MCS,
+        min_samples=None,
+        metric='euclidean', alpha=1.0, p=None,
+        algorithm='best', leaf_size=40,
+        memory=Memory(location=None),
+        approx_min_span_tree=True,
+        gen_min_span_tree=False,
+        core_dist_n_jobs=-1,
+        cluster_selection_method='eom',
+        allow_single_cluster=False,
+        prediction_data=False,
+        match_reference_implementation=False).fit(
+            chunk[['emb1', 'emb2']])
+
+    return clustering.labels_
+
+
+def reclassify_chunk(chunk, clean_cutoff, noisy_cutoff):
+
+    # (empty, but with columns, in case all cells end up in the other one)
+    clean = chunk.iloc[:0]
+    noisy = chunk.iloc[:0]
+    for name, cluster in chunk.groupby('cluster_2d'):
+        if name != -1:
+
+            # if a cluster contains >= n% clean data,
+            # reclassify all clustering cells as clean
+            if (
+               (len(cluster[cluster[
+                'QC_status'] == 'clean']) / len(cluster)) >=
+               clean_cutoff):
+                clean = pd.concat([clean, cluster], axis=0)
+
+            # elif a cluster contains >= n% noisy data,
+            # reclassify all clustering cells as noisy
+            elif (
+                 (len(cluster[cluster[
+                  'QC_status'] == 'noisy']) / len(cluster)) >=
+                    noisy_cutoff):
+                noisy = pd.concat([noisy, cluster], axis=0)
+
+            # else use original QC_status assignments
+            else:
+                clean = pd.concat(
+                    [clean, 
+                     cluster[cluster['QC_status'] == 'clean']],
+                    axis=0
+                )
+                noisy = pd.concat(
+                    [noisy, 
+                     cluster[cluster['QC_status'] == 'noisy']],
+                    axis=0
+                )
+
+    # consider -1 cells from clean data as noisy
+    clean_outliers = chunk[
+        (chunk['cluster_2d'] == -1) &
+        (chunk['QC_status'] == 'clean')].copy()
+    noisy = pd.concat([noisy, clean_outliers], axis=0)
+
+    # consider -1 cells from noisy data to be noisy
+    noisy_outliers = chunk[
+        (chunk['cluster_2d'] == -1) &
+        (chunk['QC_status'] == 'noisy')].copy()
+    noisy = pd.concat([noisy, noisy_outliers], axis=0)
+
+    clean['Reclass'] = 'clean'
+    noisy['Reclass'] = 'noisy'
+
+    chunk.loc[
+        chunk.index.isin(clean.index), 'Reclass'] = 'clean'
+    chunk.loc[
+        chunk.index.isin(noisy.index), 'Reclass'] = 'noisy'
+
+    return chunk, clean, noisy
+
+
 def metaQC(data, self, args):
 
     print()
@@ -109,8 +396,7 @@ def metaQC(data, self, args):
 
     # specify the names of modules in the pipeline that perform
     # data redaction prior to the metaQC module
-    modules = ['aggregateData', 'selectROIs', 'intensityFilter',
-               'areaFilter', 'cycleCorrelation', 'pruneOutliers']
+    modules = REDACTION_MODULES
 
     # Checkpoints of these modules are read lazily and one at a time (see
     # read_checkpoint below) rather than all being held in memory at once;
@@ -151,79 +437,15 @@ def metaQC(data, self, args):
         
         else:  # generate QCData
              
-            # loop over modules to get data redacted by each module (noisy):
-            # rows present after one module but absent after the next. Only
-            # two consecutive checkpoints are in memory at any time, and the
-            # second is read index-only.
-            noisy_parts = []
-            for module_idx in range(len(modules) - 1):
-
-                module, next_module = modules[module_idx:module_idx + 2]
-
-                module_data = read_checkpoint(module)
-                if module_idx == len(modules) - 2:
-                    next_index = data.index
-                else:
-                    next_index = read_checkpoint(next_module, columns=[]).index
-
-                # isolate redacted data
-                noise = module_data[~module_data.index.isin(next_index)].copy()
-                del module_data
-
-                # if noisy data exists, add a QC stage column
-                if not noise.empty:
-                    noise.loc[:, 'Filter'] = next_module
-
-                # if negative ROI selection, include gated cells as noisy
-                # data; if postive ROI selection, don't count them as noisy
-                if self.delintMode or next_module != 'selectROIs':
-                    noisy_parts.append(noise)
-                del noise
-
-            # combine noisy data from all modules into a single dataframe
-            noisyData = pd.DataFrame()
-            for noise in noisy_parts:
-                noisyData = pd.concat([noisyData, noise], axis=0)
-            del noisy_parts
-        
-            if noisyData.empty:
+            QCData = build_qc_data(
+                data, self, modules, abx_channels_dna, read_checkpoint
+            )
+            if QCData is None:
                 logger.info(
                     'No data were filtered during prior QC stages. '
                     'Returning unfiltered data without reclassification.'
                 )
                 return data
-
-            # create QC_status column for combined noisy data
-            noisyData.loc[:, 'QC_status'] = 'noisy'
-
-            # get raw version (untransformed, not rescaled) of data
-            # from fully-redacted (clean) dataframe
-            cleanDataRaw = read_checkpoint(modules[0])
-            cleanDataRaw = cleanDataRaw[
-                cleanDataRaw.index.isin(data.index)].copy()
-
-            # create QC_status column for selected clean data
-            cleanDataRaw.loc[:, 'QC_status'] = 'clean'
-
-            # append noisyData to cleanDataRaw, row-wise
-            QCData = pd.concat([cleanDataRaw, noisyData], axis=0)
-            del cleanDataRaw, noisyData
-
-            # shuffle QCData row order to randomize cells for clustering chunks
-            QCData = QCData.sample(frac=1.0, random_state=5)
-            QCData.reset_index(drop=True, inplace=True)
-
-            # log-transform QCData
-            QCData.loc[:, abx_channels_dna] += 0.001
-            QCData.loc[:, abx_channels_dna] = np.log10(
-                QCData[abx_channels_dna]
-            )
-
-            # rescale channel signal intensities (0-1) per channel per sample
-            QCData = prune_outliers(
-                QCData, [(channel, 0.0, 100.0) for channel in abx_channels_dna],
-                samples=data['Sample'].unique()
-            )
 
             # save QCData
             QCData.to_parquet(
@@ -459,19 +681,8 @@ def metaQC(data, self, args):
         #######################################################################
         # chunk QCData
 
-        # specify the number of cells in each clustering batch (i.e. chunk)
-        # (this limits clustering time and memory pressure)
-        batch_size = len(QCData) * self.percentDataPerChunk
+        chunks = split_chunks(QCData.index, self.percentDataPerChunk)
 
-        # ensure minimun batch size equals the batch_size variable
-        # otherwise cluster all data at once
-        if len(QCData) < (batch_size) * 2:
-            num_chunks = 1
-            chunks = np.array_split(QCData.index, num_chunks)
-        else:
-            num_chunks = math.ceil(len(QCData) / batch_size)
-            chunks = np.array_split(QCData.index, num_chunks)
-        
         #######################################################################
         # loop over QCData chunks
 
@@ -493,161 +704,13 @@ def metaQC(data, self, args):
                 if not os.path.exists(chunk_dir):
                     os.makedirs(chunk_dir)
 
-                # if embedding for current chunk has already been computed
-                # apply emb1 and emb2 to chunk dataframe
-                if os.path.exists(os.path.join(chunk_dir, 'embedding.npy')):
-
-                    # recapitulate chunk index at the point of embedding
-                    chunk = chunk[~chunk['Sample'].isin(
-                        self.samplesToRemoveClusteringQC)]
-                    chunk = chunk.sample(
-                        frac=1.0, random_state=5)
-
-                    logger.info(
-                        f'Embedding for chunk {chunk_index + 1} of '
-                        f'{len(chunks)} already exists; '
-                        'appending embedding values to chunk.'
-                    )
-
-                    embedding = np.load(
-                        os.path.join(chunk_dir, 'embedding.npy')
-                    )
-                    chunk['emb1'] = embedding[:, 0]
-                    chunk['emb2'] = embedding[:, 1]
-
-                else:
-                    # compute embedding for chunk
-                    startTime = datetime.now()
-
-                    chunk = chunk[~chunk['Sample'].isin(
-                        self.samplesToRemoveClusteringQC)]
-                    chunk = chunk.sample(
-                        frac=1.0, random_state=5)
-
-                    if self.embeddingAlgorithmQC == 'TSNE':
-                        logger.info('Computing TSNE embedding...')
-                        embedding = TSNE(
-                            n_components=2,
-                            perplexity=self.perplexityQC,
-                            early_exaggeration=self.earlyExaggerationQC,
-                            learning_rate=self.learningRateTSNEQC,
-                            metric=self.metricQC,
-                            random_state=self.randomStateQC,
-                            init='pca', n_jobs=-1).fit_transform(
-                                chunk[abx_channels_dna])
-
-                    elif self.embeddingAlgorithmQC == 'UMAP':
-                        logger.info('Computing UMAP embedding...')
-                        embedding = UMAP(
-                            n_components=2,
-                            n_neighbors=self.nNeighborsQC,
-                            learning_rate=self.learningRateUMAPQC,
-                            output_metric=self.metricQC,
-                            min_dist=self.minDistQC,
-                            repulsion_strength=self.repulsionStrengthQC,
-                            random_state=3,
-                            n_epochs=1000,
-                            init='spectral',
-                            metric='euclidean',
-                            metric_kwds=None,
-                            output_metric_kwds=None,
-                            n_jobs=-1,
-                            low_memory=False,
-                            spread=1.0,
-                            local_connectivity=1.0,
-                            set_op_mix_ratio=1.0,
-                            negative_sample_rate=5,
-                            transform_queue_size=4.0,
-                            a=None,
-                            b=None,
-                            angular_rp_forest=False,
-                            target_n_neighbors=-1,
-                            target_metric='categorical',
-                            target_metric_kwds=None,
-                            target_weight=0.5,
-                            transform_seed=42,
-                            transform_mode='embedding',
-                            force_approximation_algorithm=False,
-                            verbose=False,
-                            unique=False,
-                            densmap=False,
-                            dens_lambda=2.0,
-                            dens_frac=0.6,
-                            dens_var_shift=0.1,
-                            disconnection_distance=None,
-                            output_dens=False).fit_transform(
-                                chunk[abx_channels_dna])
-
-                    logger.info(
-                        'Embedding completed in '
-                        f'{str(datetime.now() - startTime)}'
-                    )
-
-                    np.save(os.path.join(chunk_dir, 'embedding'), embedding)
-
-                    chunk['emb1'] = embedding[:, 0]
-                    chunk['emb2'] = embedding[:, 1]
+                chunk = embed_chunk(
+                    chunk, self, abx_channels_dna, chunk_dir,
+                    f'{chunk_index + 1} of {len(chunks)}'
+                )
 
                 # define the point size for cells in the embedding
                 point_size = 50000 / len(chunk)
-
-                def reclassify_chunk(chunk, clean_cutoff, noisy_cutoff):
-
-                    clean = pd.DataFrame()
-                    noisy = pd.DataFrame()
-                    for name, cluster in chunk.groupby('cluster_2d'):
-                        if name != -1:
-                            
-                            # if a cluster contains >= n% clean data,
-                            # reclassify all clustering cells as clean
-                            if (
-                               (len(cluster[cluster[
-                                'QC_status'] == 'clean']) / len(cluster)) >=
-                               clean_cutoff):
-                                clean = pd.concat([clean, cluster], axis=0)
-                            
-                            # elif a cluster contains >= n% noisy data,
-                            # reclassify all clustering cells as noisy
-                            elif (
-                                 (len(cluster[cluster[
-                                  'QC_status'] == 'noisy']) / len(cluster)) >=
-                                    noisy_cutoff):
-                                noisy = pd.concat([noisy, cluster], axis=0)
-                            
-                            # else use original QC_status assignments
-                            else:
-                                clean = pd.concat(
-                                    [clean, 
-                                     cluster[cluster['QC_status'] == 'clean']],
-                                    axis=0
-                                )
-                                noisy = pd.concat(
-                                    [noisy, 
-                                     cluster[cluster['QC_status'] == 'noisy']],
-                                    axis=0
-                                )
-
-                    # consider -1 cells from clean data as noisy
-                    clean_outliers = chunk[
-                        (chunk['cluster_2d'] == -1) &
-                        (chunk['QC_status'] == 'clean')].copy()
-                    noisy = pd.concat([noisy, clean_outliers], axis=0)
-
-                    # consider -1 cells from noisy data to be noisy
-                    noisy_outliers = chunk[
-                        (chunk['cluster_2d'] == -1) &
-                        (chunk['QC_status'] == 'noisy')].copy()
-                    noisy = pd.concat([noisy, noisy_outliers], axis=0)
-
-                    clean['Reclass'] = 'clean'
-                    noisy['Reclass'] = 'noisy'
-                    
-                    chunk.loc[
-                        chunk.index.isin(clean.index), 'Reclass'] = 'clean'
-                    chunk.loc[
-                        chunk.index.isin(noisy.index), 'Reclass'] = 'noisy'
-
-                    return chunk, clean, noisy
 
                 # interact with plots to identify optimal min cluster size
                 while not check_report_structure(report_path):
@@ -736,22 +799,9 @@ def metaQC(data, self, args):
                                  plot_width, legend_height]
                             )
 
-                            clustering = hdbscan.HDBSCAN(
-                                min_cluster_size=MCS,
-                                min_samples=None,
-                                metric='euclidean', alpha=1.0, p=None,
-                                algorithm='best', leaf_size=40,
-                                memory=Memory(location=None),
-                                approx_min_span_tree=True,
-                                gen_min_span_tree=False,
-                                core_dist_n_jobs=-1,
-                                cluster_selection_method='eom',
-                                allow_single_cluster=False,
-                                prediction_data=False,
-                                match_reference_implementation=False).fit(
-                                    chunk[['emb1', 'emb2']])
+                            labels = cluster_chunk(chunk, MCS)
 
-                            chunk['cluster_2d'] = clustering.labels_
+                            chunk['cluster_2d'] = labels
 
                             # scatter point selection tool assumes a
                             # sorted index, but the index of QCdata is
@@ -762,7 +812,7 @@ def metaQC(data, self, args):
                             print()
                             logger.info(
                                 f'min_cluster_size = {MCS} '
-                                f'{np.unique(clustering.labels_)}'
+                                f'{np.unique(labels)}'
                             )
                            
                             # PLOT embedding
@@ -1496,26 +1546,13 @@ def metaQC(data, self, args):
                             print()
                             for i in rnge:
 
-                                clustering = hdbscan.HDBSCAN(
-                                    min_cluster_size=i,
-                                    min_samples=None,
-                                    metric='euclidean', alpha=1.0, p=None,
-                                    algorithm='best', leaf_size=40,
-                                    memory=Memory(location=None),
-                                    approx_min_span_tree=True,
-                                    gen_min_span_tree=False,
-                                    core_dist_n_jobs=-1,
-                                    cluster_selection_method='eom',
-                                    allow_single_cluster=False,
-                                    prediction_data=False,
-                                    match_reference_implementation=False).fit(
-                                        chunk[['emb1', 'emb2']])
+                                labels = cluster_chunk(chunk, i)
 
-                                chunk['cluster_2d'] = clustering.labels_
+                                chunk['cluster_2d'] = labels
 
                                 logger.info(
                                     f'min_cluster_size = {i} '
-                                    f'{np.unique(clustering.labels_)}'
+                                    f'{np.unique(labels)}'
                                 )
                         #######################################################
 
@@ -1646,22 +1683,8 @@ def metaQC(data, self, args):
                                 f'{final_mcs_entry}'
                             )
 
-                            clustering = hdbscan.HDBSCAN(
-                                min_cluster_size=final_mcs_entry,
-                                min_samples=None,
-                                metric='euclidean', alpha=1.0, p=None,
-                                algorithm='best', leaf_size=40,
-                                memory=Memory(location=None),
-                                approx_min_span_tree=True,
-                                gen_min_span_tree=False,
-                                core_dist_n_jobs=-1,
-                                cluster_selection_method='eom',
-                                allow_single_cluster=False,
-                                prediction_data=False,
-                                match_reference_implementation=False).fit(
-                                chunk[['emb1', 'emb2']]
-                            )
-                            chunk['cluster_2d'] = clustering.labels_
+                            labels = cluster_chunk(chunk, final_mcs_entry)
+                            chunk['cluster_2d'] = labels
                         
                         # exit program if all cells are considered ambiguous 
                         # by the clustering algorithm (likely too few 

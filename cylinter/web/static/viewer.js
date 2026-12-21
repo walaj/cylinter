@@ -31,6 +31,8 @@ void main() {
 const POINT_VERTEX = `#version 300 es
 layout(location = 0) in vec2 position;
 layout(location = 1) in float value;
+layout(location = 2) in vec4 paint;  // the cell's own color, used when painted is set
+uniform bool painted;
 uniform vec4 transform;  // clip = position * xy + zw
 uniform float size;
 uniform vec2 range;
@@ -42,7 +44,7 @@ void main() {
   gl_PointSize = size;
   float t = clamp((value - range.x) / (range.y - range.x), 0.0, 1.0) * 9.0;
   int i = min(int(t), 8);
-  tint = flat_color.a > 0.0 ? flat_color.rgb : mix(ramp[i], ramp[i + 1], t - float(i));
+  tint = painted ? paint.rgb : flat_color.a > 0.0 ? flat_color.rgb : mix(ramp[i], ramp[i + 1], t - float(i));
 }`;
 const POINT_FRAGMENT = `#version 300 es
 precision highp float;
@@ -85,12 +87,15 @@ export class Viewer {
     this.pointArray = gl.createVertexArray();
     this.buffers = [gl.createBuffer(), gl.createBuffer()];
     this.groupBuffer = gl.createBuffer();
+    this.colorBuffer = gl.createBuffer();
     gl.bindVertexArray(this.pointArray);
     this.buffers.forEach((buffer, i) => {
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.enableVertexAttribArray(i);
       gl.vertexAttribPointer(i, i ? 1 : 2, gl.FLOAT, false, 0, 0);
     });
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.colorBuffer);
+    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.groupBuffer);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
@@ -127,6 +132,8 @@ export class Viewer {
   // `low` is the color of cells removed by the lower cutoff
   setPoints(xy, values, valid, range, low = REMOVED) {
     const gl = this.gl;
+    gl.bindVertexArray(this.pointArray);
+    gl.disableVertexAttribArray(2);
     // log(0) is -Infinity, which shaders do not handle reliably
     const shaderValues = Float32Array.from(values, v => Math.max(v, -1e30));
     [xy, shaderValues].forEach((data, i) => {
@@ -153,6 +160,25 @@ export class Viewer {
     this.points.groups = { kept, count: flags.length };
     this.draw();
     return flags.length - kept;
+  }
+
+  // four bytes per cell (the last is unused); draws every cell in its color
+  setColors(colors) {
+    const gl = this.gl;
+    gl.bindVertexArray(this.pointArray);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.colorBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, colors, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(2);
+    this.points.painted = true;
+    this.draw();
+  }
+
+  // with setColors(): fades (or hides) the cells whose flag is 0
+  setPicked(flags, hide = false) {
+    if (flags) this.setRemoved(Uint8Array.from(flags, f => (f ? 1 : 0)));
+    else this.points.groups = null;
+    this.points.hideRest = hide;
+    this.draw();
   }
 
   // ------------------------------------------------------------------- view
@@ -370,6 +396,17 @@ export class Viewer {
     const pick = (from, to) => {
       if (to > from) gl.drawElements(gl.POINTS, to - from, gl.UNSIGNED_INT, from * 4);
     };
+    gl.uniform1i(u.painted, this.points.painted ? 1 : 0);
+    if (this.points.painted) {
+      if (!groups) { run(0, count); return; }
+      if (!this.points.hideRest) {
+        gl.uniform1f(u.opacity, s.pointOpacity * 0.12);
+        pick(0, groups.kept);
+        gl.uniform1f(u.opacity, s.pointOpacity);
+      }
+      pick(groups.kept, groups.count);
+      return;
+    }
     if (s.removed) {
       const paint = color => gl.uniform4f(u.flat_color, ...color.map(v => v / 255), 1);
       if (!groups) { paint(low); run(0, first); }

@@ -25,6 +25,12 @@
     <h2>Samples <kbd>← →</kbd></h2>
     <div id="facets"></div>
   </section>
+  <section id="colors-section" hidden>
+    <h2>Colors</h2>
+    <ul id="legend"></ul>
+    <p id="selection"></p>
+    <button id="skip-clusters">Skip this step</button>
+  </section>
   <section id="display">
     <h2>Display</h2>
     <label class="check"><input type="checkbox" id="show-kept" aria-keyshortcuts="K"> Kept cells <kbd>K</kbd></label>
@@ -42,6 +48,12 @@
 <main>
   <canvas id="view" aria-label="Tissue image with cells. Drag to pan, scroll to zoom."></canvas>
   <canvas id="overlay" aria-hidden="true"></canvas>
+  <div id="map" hidden>
+    <canvas id="map-view" aria-label="Map of cells by marker expression. Drag around cells to select them, scroll to zoom."></canvas>
+    <canvas id="map-overlay" aria-hidden="true"></canvas>
+    <div id="color-by" role="group" aria-label="Color cells by"></div>
+  </div>
+  <div id="cluster-setup" hidden></div>
   <div id="view-tools">
     <button id="zoom-in" aria-label="Zoom in">+</button>
     <button id="zoom-out" aria-label="Zoom out">&minus;</button>
@@ -51,7 +63,7 @@
 </main>
 
 <footer>
-  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas><button id="plot-range" hidden></button></div>
+  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas><canvas id="cluster-chart" aria-hidden="true" hidden></canvas><button id="plot-range" hidden></button></div>
   <div id="regions" hidden>
     <section>
       <h2 id="regions-title">Regions to remove</h2>
@@ -86,6 +98,7 @@
   </div>
   <form id="cutoffs">
     <p id="counts"></p>
+    <label id="cluster-size-row" hidden><span>Smallest cluster</span> <input id="cluster-size" type="number" min="2" step="1"></label>
     <label class="lower"><span>Lower cutoff</span> <input id="lower" type="number" step="any"></label>
     <label class="upper"><span>Upper cutoff</span> <input id="upper" type="number" step="any"></label>
     <div class="row">

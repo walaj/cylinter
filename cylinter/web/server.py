@@ -30,6 +30,7 @@ STATIC_FILES = {
     'app.js': ('app.js', 'text/javascript; charset=utf-8'),
     'viewer.js': ('viewer.js', 'text/javascript; charset=utf-8'),
     'regions.js': ('regions.js', 'text/javascript; charset=utf-8'),
+    'clusters.js': ('clusters.js', 'text/javascript; charset=utf-8'),
     'histogram.js': ('histogram.js', 'text/javascript; charset=utf-8'),
 }
 LOCAL_HOSTS = {'localhost', '127.0.0.1'}
@@ -100,6 +101,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(session.outliers(*parts[2:]))
         if parts[:2] == ['api', 'facets'] and len(parts) == 3:
             return self._json(session.facets(parts[2]))
+        if parts[:2] == ['api', 'clusters'] and len(parts) in (3, 4):
+            return self._get_clusters(session.clusters, *parts[2:])
         if parts[:2] == ['api', 'layer'] and len(parts) == 4:
             return self._json(session.layer(*parts[2:]))
         if parts[:2] == ['api', 'regions'] and len(parts) == 3:
@@ -112,6 +115,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(
                 session.tile(sample, layer, *map(int, parts[4:]))
             )
+        self._json({'error': 'Not found.'}, 404)
+
+    def _get_clusters(self, clusters, what, *size):
+        if what in ('labels', 'names') and size:
+            if what == 'labels':
+                return self._send(clusters.labels(*size))
+            return self._json(clusters.names(*size))
+        if what == 'info' and not size:
+            return self._json(clusters.info())
+        if what in ('cells', 'markers') and not size:
+            return self._send(getattr(clusters, what)())
         self._json({'error': 'Not found.'}, 404)
 
     def _post(self, parts, body):
@@ -131,13 +145,20 @@ class Handler(BaseHTTPRequestHandler):
             self.session.start_apply(parts[2])
         elif len(parts) == 3 and parts[:2] == ['api', 'regions']:
             self.session.edit_regions(parts[2], body)
+        elif parts == ['api', 'clusters', 'start']:
+            self.session.start_clustering()
+        elif parts == ['api', 'clusters', 'switch']:
+            self.session.clusters.switch(body.get('on'))
+        elif parts == ['api', 'clusters', 'settings']:
+            self.session.clusters.save(
+                body.get('size'), body.get('clean'), body.get('noisy'))
         else:
             return self._json({'error': 'Not found.'}, 404)
         self._json(self.session.state())
 
     @staticmethod
     def _has_cutoffs(step):
-        return step in STEPS and STEPS[step].kind != 'regions'
+        return step in STEPS and STEPS[step].kind in ('cutoffs', 'percentiles')
 
     def _json(self, value, status=200):
         self._send(json.dumps(value).encode(), 'application/json', status)
@@ -173,7 +194,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='cylinter-web',
         description='Run the first CyLinter steps, from region selection to '
-                    'outlier pruning, in a browser.'
+                    'metaQC, in a browser.'
     )
     parser.add_argument('config', type=pathlib.Path,
                         help='Path to the configuration YAML file')

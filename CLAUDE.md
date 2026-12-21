@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (70 tests; new helpers are checked against reference implementations of
+  (74 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -63,10 +63,10 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
     `clustering: {MCS_2d: 20}` to the report, delete a stale `clustering/`
     output dir first. `frequencyStats` needs `controlGroups=["X-FALSE"]`
     with the synthetic data.
-  - `metaQC: true` cannot finish headlessly (waits on the GUI). To test it,
-    let it write `metaQC/QCData.parquet`, then seed
-    `metaQC/reclass_<pct>_<MCS>_<clean>_<noisy>.parquet` and
-    `progress.yml` and re-run.
+  - `metaQC: true` headless: put `metaQC: {MCS: 30, reclassThresholds:
+    [0.8, 0.8]}` (int, floats) in the report and `chunk_index: 0` in
+    `metaQC/progress.yml`, with no `reclass_*.parquet` there. Without valid
+    settings the module waits for its window forever, so set a time limit.
   - With small data, peak RSS is dominated by ~520 MB of imports; use
     millions of cells to measure memory.
 
@@ -84,10 +84,10 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   frequencyStats, curateThumbnails.
 - User choices persist in `outDir/cylinter_report.yml`.
 - `cylinter/web/` — browser interface for selectROIs, intensityFilter,
-  areaFilter, cycleCorrelation and pruneOutliers (branch `web-ui`). Run
+  areaFilter, cycleCorrelation, pruneOutliers and metaQC (branch `web-ui`). Run
   `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
   nothing has been run yet. Continue with
-  `cylinter --module metaQC config.yml`.
+  `cylinter --module PCA config.yml`.
   - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
     selections. `server.py`: stdlib HTTP, localhost only. `static/`: plain
     JS and WebGL2, no build step.
@@ -99,6 +99,14 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
     cutoffs of the markers before it; `web_state.json` keeps those cutoffs
     (`pruned_before`) to flag markers to check again. logTransform is not
     interactive and runs after cycleCorrelation, or at start-up.
+  - metaQC (`clusters.py`, `static/clusters.js`) is optional: the config
+    decides, unless the user switches it on or off in the browser
+    (`clustering_on` in `web_state.json`; the config is never changed). The
+    first chunk is previewed with functions shared with the module
+    (`build_qc_data`, `embed_chunk`, `cluster_chunk`), and applying runs the
+    module itself with the saved settings. `QCData.parquet` and the
+    embeddings are deleted and rebuilt when checkpoints or settings change,
+    which the napari module does not do.
   - Hotkeys: put the letter in `aria-keyshortcuts` on a button or checkbox;
     `app.js` clicks it and the CSS shows the letter on buttons.
   - `fromPercentile` in `app.js` repeats numpy's percentile arithmetic so

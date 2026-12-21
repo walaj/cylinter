@@ -558,3 +558,136 @@ def test_facets_and_bad_percentiles(prune_session):
             prune_session.set_cutoffs('pruneOutliers', 'CD3', lower, upper)
     with pytest.raises(UserError):
         prune_session.set_cutoffs('pruneOutliers', 'nope', 0, 100)
+
+
+# --------------------------------------------------------------------------
+# cluster check (metaQC)
+
+@pytest.fixture
+def cluster_session(session):
+    """Three kinds of cells; some of each have been removed."""
+    config = session.config
+    pd.DataFrame({'channel_number': [1, 2, 3], 'cycle_number': [1, 1, 1],
+                  'marker_name': ['DNA1', 'CD3', 'CD8']}
+                 ).to_csv(config.inDir / 'markers.csv', index=False)
+    rng = np.random.default_rng(4)
+    n = 600
+    kind = np.arange(n) % 3
+    frames = []
+    for sample in ('s1', 's2'):
+        frames.append(pd.DataFrame({
+            'CellID': np.arange(n),
+            'DNA1': rng.lognormal(8, 0.1, n),
+            'CD3': np.exp(3 + 2 * kind + rng.normal(0, 0.1, n)),
+            'CD8': np.exp(3 + (kind == 1) + rng.normal(0, 0.1, n)),
+            'X_centroid': rng.uniform(0, SIDE, n),
+            'Y_centroid': rng.uniform(0, SIDE, n),
+            'Area': rng.lognormal(5, 0.4, n), 'Sample': sample,
+            'Condition': 'A', 'Replicate': 1}))
+    data = pd.concat(frames, ignore_index=True)
+    kind = np.tile(kind, 2)
+    # nearly all of kind 0 is kept, nearly all of kind 1 is removed
+    chance = np.array([0.03, 0.97, 0.5])[kind]
+    keep = data[rng.random(len(data)) > chance]
+    for module in ('aggregateData', 'selectROIs', 'intensityFilter'):
+        data.to_parquet(session.checkpoint(module))
+    for module in ('areaFilter', 'cycleCorrelation', 'logTransform',
+                   'pruneOutliers'):
+        keep.to_parquet(session.checkpoint(module))
+    config.metaQC = True
+    config.percentDataPerChunk = 0.5
+    # the arrangement itself is not tested here; this one takes no time
+    config.embeddingAlgorithmQC = 'TSNE'
+    config.randomStateQC = 1
+    return Session(config, session.config_path)
+
+
+def test_cluster_preview_matches_module(cluster_session):
+    clusters = cluster_session.clusters
+    assert clusters.describe()['chunks'] == 2 and clusters.version() is None
+    with pytest.raises(UserError):
+        clusters.save(30, 0.9, 0.9)  # nothing to look at yet
+    clusters.prepare()
+    info = clusters.info()
+    n = info['cells']
+    labels = np.frombuffer(clusters.labels(30), '<i4')
+    raw = clusters.cells()
+    assert len(raw) == n * 19 and len(labels) == n
+    assert len(clusters.markers()) == n * len(info['channels'])
+    assert set(clusters.names(30)) == {str(i) for i in set(labels) - {-1}}
+    clean = np.frombuffer(raw, 'u1', offset=n * 18) == 0
+    sample = np.frombuffer(raw, '<u2', n, offset=n * 16)
+    xy = np.frombuffer(raw, '<f4', n * 2, offset=n * 8).reshape(n, 2)
+
+    # the rule in clusters.js
+    kept = clean.copy()
+    for cluster in set(labels):
+        cells = labels == cluster
+        if cluster == -1:
+            kept[cells] = False
+        elif clean[cells].mean() >= 0.8:
+            kept[cells] = True
+        elif (~clean[cells]).mean() >= 0.8:
+            kept[cells] = False
+    assert (kept & ~clean).any() and (~kept & clean).any()
+
+    clusters.save(30, 0.8, 0.8)
+    assert clusters.is_saved(clusters.choices(cluster_session._read_report()))
+    result = cluster_session.apply('metaQC')
+    assert result['restored'] > 0 and result['dropped'] > 0
+    assert result['after'] == (
+        result['before'] + result['restored'] - result['dropped'])
+    # the module agrees about every cell of the first chunk
+    out = pd.read_parquet(cluster_session.checkpoint('metaQC'))
+    left = set(zip(out['Sample'], out['X_centroid'].astype('f4'),
+                   out['Y_centroid'].astype('f4')))
+    names = info['samples']
+    assert [(names[s], x, y) in left for s, (x, y) in zip(sample, xy)
+            ] == kept.tolist()
+
+
+def test_cluster_data_is_rebuilt_when_cells_change(cluster_session):
+    session, clusters = cluster_session, cluster_session.clusters
+    clusters.prepare()
+    clusters.save(30, 1, 1)
+    first = clusters.version()
+    assert first
+    path = session.checkpoint('pruneOutliers')
+    time.sleep(0.01)
+    pd.read_parquet(path).iloc[10:].to_parquet(path)
+    assert clusters.version() is None
+    choices = clusters.choices(session._read_report())
+    assert not clusters.is_saved(choices)
+    with pytest.raises(UserError):
+        session.apply('metaQC')
+    clusters.prepare()
+    assert clusters.version() not in (None, first)
+    assert not clusters.is_saved(choices)  # look at the new clusters first
+    kept = np.frombuffer(clusters.cells(), 'u1',
+                         offset=clusters.info()['cells'] * 18) == 0
+    assert kept.any()
+
+
+def test_cluster_check_can_be_skipped(cluster_session):
+    session, clusters = cluster_session, cluster_session.clusters
+    before = pd.read_parquet(session.checkpoint('pruneOutliers'))
+    assert not clusters.is_saved(clusters.choices(session._read_report()))
+    clusters.switch(False)
+    assert clusters.is_saved(clusters.choices(session._read_report()))
+    assert session.apply('metaQC') == {
+        'before': len(before), 'after': len(before)}
+    assert session._output_status('metaQC', {'metaQC': 'off'}) == 'done'
+    clusters.switch(True)
+    assert session._output_status(
+        'metaQC', {'metaQC': [30, 1.0, 1.0]}) == 'changed'
+
+
+def test_no_clusters_is_explained(cluster_session):
+    clusters = cluster_session.clusters
+    clusters.prepare()
+    clusters.save(clusters.info()['cells'], 1, 1)
+    with pytest.raises(UserError, match='ambiguous'):
+        cluster_session.apply('metaQC')
+    for bad in ((1, 1, 1), (30, 2, 1), (30, 1, None)):
+        with pytest.raises(UserError):
+            clusters.save(*bad)

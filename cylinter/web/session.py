@@ -5,7 +5,6 @@ same rules as the napari modules, and filtering itself is done by the
 modules' own apply_*_cutoffs() functions.
 """
 
-import functools
 import json
 import logging
 import math
@@ -31,6 +30,7 @@ from ..modules.cycleCorrelation import (
 )
 from ..modules.intensityFilter import apply_intensity_cutoffs, intensityFilter
 from ..modules.logTransform import logTransform
+from ..modules.metaQC import metaQC
 from ..modules.pruneOutliers import (
     apply_pruning, plot_facets, pruneOutliers
 )
@@ -46,12 +46,14 @@ from ..utils import (
     single_channel_pyramid, sort_qc_report
 )
 from . import regions
+from .cache import once_per_key
+from .clusters import Clusters
 from .regions import ArtifactFiles, Draft, Selection, UserError
 
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 512
-NEXT_MODULE = 'metaQC'  # where the regular pipeline takes over
+NEXT_MODULE = 'PCA'  # where the regular pipeline takes over
 AUTOMATED = 'Automated ROI Selections (neg.)'
 
 
@@ -60,7 +62,7 @@ class Step:
     module: Callable
     label: str
     input_module: str
-    kind: str = 'cutoffs'  # or 'regions' or 'percentiles'
+    kind: str = 'cutoffs'  # or 'regions', 'percentiles' or 'clusters'
     axis_label: str = ''
     bins_setting: str = ''
 
@@ -79,6 +81,7 @@ STEPS = OrderedDict((step.name, step) for step in (
     Step(cycleCorrelation, 'Cycle correlation', 'areaFilter',
          bins_setting='numBinsCorrelation'),
     Step(pruneOutliers, 'Outliers', 'logTransform', kind='percentiles'),
+    Step(metaQC, 'Cluster check', 'pruneOutliers', kind='clusters'),
 ))
 
 
@@ -109,31 +112,6 @@ def gaussian(x, y):
             'peak': float(np.exp(middle - slope**2 / (2 * curvature)))}
 
 
-def once_per_key(maxsize):
-    """Cache a method; concurrent calls for one key compute it only once."""
-    def decorate(func):
-        cache, locks, guard = OrderedDict(), {}, threading.Lock()
-
-        @functools.wraps(func)
-        def wrapper(*key):
-            with guard:
-                lock = locks.setdefault(key, threading.Lock())
-            with lock:
-                with guard:
-                    if key in cache:
-                        cache.move_to_end(key)
-                        return cache[key]
-                value = func(*key)
-                with guard:
-                    cache[key] = value
-                    while len(cache) > maxsize:
-                        old, _ = cache.popitem(last=False)
-                        locks.pop(old, None)
-                return value
-        return wrapper
-    return decorate
-
-
 class Session:
 
     def __init__(self, config, config_path):
@@ -156,6 +134,7 @@ class Session:
         )
         self.roi_key = ('Manual ROI Selections (neg.)' if config.delintMode
                         else 'Manual ROI Selections (pos.)')
+        self.clusters = Clusters(self)
 
     def import_cells(self):
         """Run aggregateData (not interactive) if nothing has been run yet."""
@@ -517,6 +496,8 @@ class Session:
         if STEPS[step_name].kind == 'regions':
             return {s: self._saved_selection(s, report).fingerprint()
                     for s in samples}
+        if STEPS[step_name].kind == 'clusters':
+            return {step_name: self.clusters.choices(report)}
         saved = report.get(step_name) or {}
         choices = {}
         for sample in samples:
@@ -533,10 +514,14 @@ class Session:
             return [str(s) for s in self.config.samplesForROISelection]
         if STEPS[step_name].kind == 'percentiles':
             return list(self.abx_channels)
+        if STEPS[step_name].kind == 'clusters':
+            return [step_name]  # one set of choices for all samples
         return natsorted(cells)
 
     def _is_reviewed(self, step_name, samples, choices):
         """{sample: whether its choices have been saved}"""
+        if STEPS[step_name].kind == 'clusters':
+            return {step_name: self.clusters.is_saved(choices[step_name])}
         if STEPS[step_name].kind != 'regions':
             return {s: choices[s] is not None for s in samples}
         # "no regions needed" leaves no trace in the QC report, so reviewed
@@ -617,6 +602,9 @@ class Session:
                 self._mtime('logTransform') < self._mtime('cycleCorrelation')):
             return ('The logTransform checkpoint is older than the '
                     'cycleCorrelation one. Restart CyLinter to update it.')
+        if step.kind == 'clusters' and self.clusters.missing():
+            return ('These checkpoints are missing: '
+                    + ', '.join(self.clusters.missing()))
         if step.kind == 'regions':
             config = self.config
             if (config.autoArtifactDetection and
@@ -682,6 +670,8 @@ class Session:
                     'edited': (step.kind == 'regions' and s in self.drafts
                                and self.drafts[s].edited),
                 } for s in samples]
+                if step.kind == 'clusters':
+                    info['clustering'] = self.clusters.describe()
                 if info['status'] != 'done':
                     blocked = f'Apply {step.label.lower()} first.'
             return {
@@ -903,6 +893,20 @@ class Session:
 
         threading.Thread(target=run).start()
 
+    def _note(self, text):
+        """Tell the browser what the running job is doing."""
+        with self.lock:
+            if self.job:
+                self.job = {**self.job, 'note': text}
+
+    def start_clustering(self):
+        with self.lock:
+            self._check_idle()
+            step = self.state()['steps'][-1]
+            if step['status'] == 'locked':
+                raise UserError(step['reason'])
+            self._start('cluster', self.clusters.prepare)
+
     def start_apply(self, step_name):
         """Filter the data and write the step's checkpoint in the background."""
         with self.lock:
@@ -914,6 +918,8 @@ class Session:
                 raise UserError(step['reason'])
             missing = [s['name'] for s in step['items']
                        if s['edited'] or not s['saved']]
+            if missing and step['kind'] == 'clusters':
+                raise UserError('Save the cluster settings first.')
             if missing:
                 raise UserError(
                     'Save cutoffs or regions for everything first. '
@@ -939,6 +945,11 @@ class Session:
             del data
             self._plot_pruning(report)
             return {'before': before, 'after': after}
+        if step.kind == 'clusters':
+            self._note('Saving plots…')
+            self.clusters.plot(report)
+            return {'before': before, 'after': len(data),
+                    **self.clusters.outcome()}
         return {'before': before, 'after': len(data)}
 
     def _run_filter(self, step_name, data, report):
@@ -971,6 +982,8 @@ class Session:
         if step_name == 'areaFilter':
             return apply_area_cutoffs(
                 data, config, report, markers, samples, folder('area'))
+        if step_name == 'metaQC':
+            return self.clusters.apply(data, report)
         if step_name == 'pruneOutliers':
             return apply_pruning(
                 data, config, report, markers, self.abx_channels,
@@ -989,11 +1002,8 @@ class Session:
             self.checkpoint('logTransform'),
             columns=['Sample', 'Condition', 'Area', *self.abx_channels])
         for number, marker in enumerate(self.abx_channels, 1):
-            with self.lock:
-                if self.job:
-                    self.job = {**self.job, 'note':
-                                f'Saving plots for {marker} ({number} of '
-                                f'{len(self.abx_channels)})'}
+            self._note(f'Saving plots for {marker} ({number} of '
+                       f'{len(self.abx_channels)})')
             lower, upper = report['pruneOutliers'][marker]
             trimmed = prune_outliers(data, [(marker, lower, upper)])
             for frame, name in ((data, 'raw'), (trimmed, 'trimmed')):
