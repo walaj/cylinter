@@ -493,8 +493,19 @@ def intensityFilter(data, self, args):
         QTimer().singleShot(0, viewer.close)
 
     print()
-    
-    ###########################################################################
+
+    return apply_intensity_cutoffs(
+        data, self, qc_report, markers, samples, intensity_dir
+    )
+
+
+def apply_intensity_cutoffs(data, self, qc_report, markers, samples, intensity_dir):
+    """Drop cells outside the cutoffs stored in qc_report['intensityFilter'].
+
+    Shared by the napari module above and the browser interface
+    (cylinter/web), so both produce identical checkpoints.
+    """
+
     # save histogram plots with selected data highlighted
 
     plot_dir = os.path.join(intensity_dir, 'plots')
@@ -537,7 +548,7 @@ def intensityFilter(data, self, args):
         fig, ax = plt.subplots()
 
         n, bins, patches = plt.hist(
-            values, 
+            values[np.isfinite(values)],  # log(0) cannot be plotted
             bins=self.numBinsIntensity,
             density=False, color='b', ec='none',
             alpha=0.5, histtype='stepfilled',

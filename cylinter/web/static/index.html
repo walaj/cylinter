@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CyLinter</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>CyLinter</h1>
+  <nav id="steps" aria-label="Steps"></nav>
+  <p id="message" role="status"></p>
+  <button id="apply" class="primary" disabled>Apply filter</button>
+</header>
+
+<aside>
+  <section>
+    <h2>Samples</h2>
+    <ul id="samples"></ul>
+  </section>
+  <section id="display">
+    <h2>Display</h2>
+    <label class="check"><input type="checkbox" id="show-kept"> Kept cells</label>
+    <label class="check"><input type="checkbox" id="show-removed"> Removed cells</label>
+    <label class="slide">Point size
+      <input type="range" id="point-size" min="1" max="30" step="0.5"></label>
+    <label class="slide">Point opacity
+      <input type="range" id="point-opacity" min="0.05" max="1" step="0.05"></label>
+    <hr>
+    <label class="check"><input type="checkbox" id="show-counterstain"> <span id="counterstain-name">Counterstain</span></label>
+    <label class="slide">Black level <input type="range" id="black" step="any"></label>
+    <label class="slide">White level <input type="range" id="white" step="any"></label>
+    <label class="check" id="outlines-row"><input type="checkbox" id="show-outlines"> Cell outlines</label>
+  </section>
+</aside>
+
+<main>
+  <canvas id="view" aria-label="Tissue image with cells. Drag to pan, scroll to zoom."></canvas>
+  <div id="view-tools">
+    <button id="zoom-in" aria-label="Zoom in">+</button>
+    <button id="zoom-out" aria-label="Zoom out">&minus;</button>
+    <button id="fit">Fit</button>
+  </div>
+  <div id="scale-bar" hidden><span></span></div>
+</main>
+
+<footer>
+  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas></div>
+  <form id="cutoffs">
+    <p id="counts"></p>
+    <label class="lower">Lower cutoff <input id="lower" type="number" step="any"></label>
+    <label class="upper">Upper cutoff <input id="upper" type="number" step="any"></label>
+    <div class="row">
+      <button type="button" id="suggest" title="Use the cutoffs suggested by the mixture model">Use suggested</button>
+      <button type="button" id="undo" title="Ctrl+Z or Cmd+Z">Undo</button>
+    </div>
+    <button type="submit" id="save" class="primary">Save cutoffs</button>
+  </form>
+</footer>
+</body>
+</html>

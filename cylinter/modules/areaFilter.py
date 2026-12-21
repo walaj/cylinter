@@ -488,7 +488,18 @@ def areaFilter(data, self, args):
 
     print()
 
-    ###########################################################################
+    return apply_area_cutoffs(
+        data, self, qc_report, markers, samples, area_dir
+    )
+
+
+def apply_area_cutoffs(data, self, qc_report, markers, samples, area_dir):
+    """Drop cells outside the cutoffs stored in qc_report['areaFilter'].
+
+    Shared by the napari module above and the browser interface
+    (cylinter/web), so both produce identical checkpoints.
+    """
+
     # save histogram plots with selected data highlighted
 
     plot_dir = os.path.join(area_dir, 'plots')
@@ -531,7 +542,8 @@ def areaFilter(data, self, args):
         fig, ax = plt.subplots()
 
         n, bins, patches = plt.hist(
-            values, bins=self.numBinsArea,
+            values[np.isfinite(values)],  # log(0) cannot be plotted
+            bins=self.numBinsArea,
             density=False, color='b', ec='none',
             alpha=0.5, histtype='stepfilled',
             range=None, label='before'

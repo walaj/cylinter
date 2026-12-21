@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (29 tests; new helpers are checked against reference implementations of
+  (45 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -83,6 +83,18 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   pruneOutliers, metaQC, PCA, setContrast, gating, clustering, clustermap,
   frequencyStats, curateThumbnails.
 - User choices persist in `outDir/cylinter_report.yml`.
+- `cylinter/web/` — browser interface for intensityFilter and areaFilter
+  (branch `web-ui`). Run `.venv/bin/python -m cylinter.web config.yml` once
+  the selectROIs checkpoint exists, then continue with
+  `cylinter --module cycleCorrelation config.yml`.
+  - `session.py`: data, cutoffs, checkpoints. `server.py`: stdlib HTTP,
+    localhost only. `static/`: plain JS and WebGL2, no build step.
+  - Filtering is done by `apply_intensity_cutoffs` / `apply_area_cutoffs`,
+    which the napari modules also call. Keep it that way.
+  - Cells are sent sorted by log value, so kept cells are one contiguous
+    run that the browser counts and draws without asking the server.
+  - `outDir/web_state.json` records which cutoffs made each checkpoint, to
+    flag output that is out of date.
 
 Helpers added by this fork (prefer them over re-implementing):
 `input_check` (cached), `get_filepath` (returns None for missing SEG/MASK),
@@ -101,7 +113,8 @@ Helpers added by this fork (prefer them over re-implementing):
 - Upstream bugs fixed: saved cutoffs skipped on re-run (see above);
   `areaFilter` used the DNA column when sliders were untouched; artifact
   masks scaled to the last-viewed sample's shape; mask/seed layers lacked
-  scale; layer-count `pop()`s broke without seg.
+  scale; layer-count `pop()`s broke without seg; a cell with zero DNA
+  intensity or area crashed the final histogram of those two filters.
 - Measured on 4.5 M synthetic cells (peak RSS, upstream -> branch, outputs
   identical): aggregateData 6.1 -> 2.7 GB, pruneOutliers 8.3 -> 3.7,
   metaQC 8.2 -> 2.5, intensityFilter 5.4 -> 4.1, areaFilter 4.9 -> 3.8,
@@ -110,11 +123,15 @@ Helpers added by this fork (prefer them over re-implementing):
 
 ## Not yet done / open questions
 
-- **No real data has been run.** Everything above is synthetic. Next step:
+- **No real data has been run end to end.** Next step:
   run a real dataset end to end, interactively.
 - Interactive paths are untested by a human: sliders, ROI drawing, artifact
   detection tools, gating, the pruneOutliers and metaQC GUIs. Only a
   mocked-viewer run and one hidden-viewer check of the artifact overlay.
+- `cylinter/web` was checked in headless Chrome on synthetic data and on
+  `~/multiplex-data/cylinter_exemplar-001` (MCMICRO exemplar, 8,665 cells;
+  the example dataset to use). Output identical to the pipeline; not yet
+  used by a human.
 - MCMICRO-layout inputs were not exercised (code kept as upstream).
 - `gating` with real gates and `curateThumbnails` output were not compared
   against upstream (thumbnails only checked to run).

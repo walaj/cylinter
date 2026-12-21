@@ -53,3 +53,4 @@ opencv-python = "*"
 
 [tool.poetry.scripts]
 cylinter = "cylinter.cylinter:main"
+cylinter-web = "cylinter.web.server:main"
