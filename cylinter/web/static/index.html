@@ -58,6 +58,10 @@
     <canvas id="map-view" aria-label="Map of cells by marker expression. Drag around cells to select them, scroll to zoom."></canvas>
     <canvas id="map-overlay" aria-hidden="true"></canvas>
     <div id="color-by" role="group" aria-label="Color cells by"></div>
+    <div id="turn" hidden>
+      <label>Turn <input type="range" id="turn-around" min="-180" max="180"></label>
+      <label>Tilt <input type="range" id="turn-tilt" min="-90" max="90"></label>
+    </div>
   </div>
   <div id="cluster-setup" hidden></div>
   <div id="view-tools">
@@ -69,7 +73,7 @@
 </main>
 
 <footer>
-  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas><canvas id="cluster-chart" aria-hidden="true" hidden></canvas><button id="plot-range" hidden></button></div>
+  <div id="plot"><canvas id="histogram" aria-hidden="true"></canvas><canvas id="cluster-chart" aria-hidden="true" hidden></canvas><canvas id="sweep-chart" aria-hidden="true" hidden></canvas><canvas id="heatmap" aria-hidden="true" hidden></canvas><button id="sweep" aria-keyshortcuts="T" hidden></button><button id="plot-range" hidden></button></div>
   <div id="cell-types" hidden></div>
   <div id="regions" hidden>
     <section>

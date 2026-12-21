@@ -24,6 +24,7 @@ from natsort import natsorted
 
 from ..modules.aggregateData import aggregateData
 from ..modules.areaFilter import apply_area_cutoffs, areaFilter
+from ..modules.clustering import clustering
 from ..modules.cycleCorrelation import (
     apply_cycle_cutoffs, compute_cycle_ratio, cycleCorrelation,
     find_dna_cycles, melt_last_ratio
@@ -52,13 +53,14 @@ from . import regions
 from .cache import once_per_key
 from .clusters import Clusters
 from .contrast import Contrast
+from .embedding import Embedding
 from .gates import Gates
 from .regions import ArtifactFiles, Draft, Selection, UserError
 
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 512
-NEXT_MODULE = 'clustering'  # where the regular pipeline takes over
+NEXT_MODULE = 'clustermap'  # where the regular pipeline takes over
 AUTOMATED = 'Automated ROI Selections (neg.)'
 
 
@@ -68,7 +70,7 @@ class Step:
     label: str
     input_module: str
     kind: str = 'cutoffs'  # or 'regions', 'percentiles', 'clusters',
-                           # 'contrast' or 'gates'
+                           # 'contrast', 'gates' or 'embedding'
     axis_label: str = ''
     bins_setting: str = ''
 
@@ -90,6 +92,7 @@ STEPS = OrderedDict((step.name, step) for step in (
     Step(metaQC, 'Cluster check', 'pruneOutliers', kind='clusters'),
     Step(setContrast, 'Contrast', 'PCA', kind='contrast'),
     Step(gating, 'Gating', 'setContrast', kind='gates'),
+    Step(clustering, 'Clustering', 'gating', kind='embedding'),
 ))
 
 # modules without choices: {module: the one before it}
@@ -148,6 +151,7 @@ class Session:
         self.clusters = Clusters(self)
         self.contrast = Contrast(self)
         self.gates = Gates(self)
+        self.embedding = Embedding(self)
 
     def import_cells(self):
         """Run aggregateData (not interactive) if nothing has been run yet."""
@@ -532,6 +536,8 @@ class Session:
             return {step_name: self.clusters.choices(report)}
         if STEPS[step_name].kind == 'gates':
             return self.gates.choices(report)
+        if STEPS[step_name].kind == 'embedding':
+            return {step_name: self.embedding.choices(report)}
         saved = report.get(step_name) or {}
         choices = {}
         for sample in samples:
@@ -547,7 +553,7 @@ class Session:
             return [str(s) for s in self.config.samplesForROISelection]
         if STEPS[step_name].kind == 'percentiles':
             return list(self.abx_channels)
-        if STEPS[step_name].kind == 'clusters':
+        if STEPS[step_name].kind in ('clusters', 'embedding'):
             return [step_name]  # one set of choices for all samples
         if STEPS[step_name].kind == 'contrast':
             return list(self.contrast.channels)
@@ -561,6 +567,8 @@ class Session:
             return {step_name: self.clusters.is_saved(choices[step_name])}
         if STEPS[step_name].kind == 'gates':
             return self.gates.is_saved(choices)
+        if STEPS[step_name].kind == 'embedding':
+            return {step_name: self.embedding.is_saved(choices[step_name])}
         if STEPS[step_name].kind != 'regions':
             return {s: choices[s] is not None for s in samples}
         # "no regions needed" leaves no trace in the QC report, so reviewed
@@ -648,6 +656,8 @@ class Session:
         if step.kind == 'clusters' and self.clusters.missing():
             return ('These checkpoints are missing: '
                     + ', '.join(self.clusters.missing()))
+        if step.kind == 'embedding':
+            return self.embedding.blocker()
         if step.kind == 'regions':
             config = self.config
             if (config.autoArtifactDetection and
@@ -714,6 +724,9 @@ class Session:
                 } for s in samples]
                 if step.kind == 'clusters':
                     info['clustering'] = self.clusters.describe()
+                if step.kind == 'embedding':
+                    info['embedding'] = self.embedding.describe()
+                    info['samples'] = self.embedding.samples()
                 if step.kind == 'gates':
                     info['gating'] = self.gates.describe()
                     if info['gating']['on']:  # some may be left out
@@ -949,14 +962,16 @@ class Session:
             if self.job:
                 self.job = {**self.job, 'note': text}
 
-    def start_clustering(self):
+    def start_grouping(self, step_name):
+        """Arrange the cells of the cluster check or the clustering step."""
+        work = {'metaQC': self.clusters, 'clustering': self.embedding}
         with self.lock:
             self._check_idle()
             step = next(
-                s for s in self.state()['steps'] if s['name'] == 'metaQC')
+                s for s in self.state()['steps'] if s['name'] == step_name)
             if step['status'] == 'locked':
                 raise UserError(step['reason'])
-            self._start('cluster', self.clusters.prepare)
+            self._start('cluster', work[step_name].prepare, step=step_name)
 
     def start_apply(self, step_name):
         """Filter the data and write the step's checkpoint in the background."""
@@ -969,7 +984,7 @@ class Session:
                 raise UserError(step['reason'])
             missing = [s['name'] for s in step['items']
                        if s['edited'] or not s['saved']]
-            if missing and step['kind'] == 'clusters':
+            if missing and step['kind'] in ('clusters', 'embedding'):
                 raise UserError('Save the cluster settings first.')
             if missing:
                 raise UserError(
@@ -1017,6 +1032,13 @@ class Session:
             del data
             self.gates.plot(report)
             return result
+        if step.kind == 'embedding':
+            result = {'before': before, 'after': len(data),
+                      **self.embedding.outcome(data)}
+            del data
+            self._note('Saving plots…')
+            self.embedding.plot(report)
+            return result
         return {'before': before, 'after': len(data)}
 
     def _run_filter(self, step_name, data, report):
@@ -1056,6 +1078,8 @@ class Session:
                 data, markers, config.dimensionEmbedding, config)
         if step_name == 'gating':
             return self.gates.apply(data, report)
+        if step_name == 'clustering':
+            return self.embedding.apply(data)
         if step_name == 'pruneOutliers':
             return apply_pruning(
                 data, config, report, markers, self.abx_channels,

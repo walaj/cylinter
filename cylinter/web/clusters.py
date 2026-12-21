@@ -37,6 +37,19 @@ SETTINGS = (
 )
 
 
+# HDBSCAN keeps this many bytes per cell and cell of the smallest cluster size
+# (measured at the peak, with 200,000 and 500,000 cells)
+BYTES = 50
+
+
+def memory():
+    """Bytes of memory in this computer; infinite if unknown."""
+    try:
+        return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+    except (AttributeError, OSError, ValueError):
+        return float('inf')
+
+
 class ModuleLog(logging.Handler):
     """Turns the module's messages into progress notes, and keeps the reason
     that it logs before it aborts."""
@@ -58,18 +71,82 @@ class ModuleLog(logging.Handler):
             self.note('Assigning cell types and saving plots…')
 
 
-class Clusters:
+class CellMap:
+    """Cells arranged by marker expression and grouped by HDBSCAN.
 
-    def __init__(self, session):
+    Subclasses provide _chunk(), which returns (cells, version), and
+    _cluster(version, size)."""
+
+    def __init__(self, session, excluded):
         self.session = session
         self.config = session.config
+        self.channels = [channel for channel in session.abx_channels
+                         if channel not in excluded]
+
+    def markers(self):
+        """n uint8 for each marker: its intensity, scaled to 0-255."""
+        chunk, _ = self._chunk()
+        return b''.join(
+            np.rint(np.nan_to_num(chunk[channel].to_numpy('float64')) * 255)
+            .clip(0, 255).astype('u1').tobytes()
+            for channel in self.channels)
+
+    @once_per_key(maxsize=16)
+    def _labels(self, version, size):
+        return np.asarray(self._cluster(version, size), dtype='<i4')
+
+    def labels(self, size):
+        """n int32: the cluster of each cell; -1 for none."""
+        size = self._check_size(size)
+        return self._labels(self._chunk()[1], size).tobytes()
+
+    def _means(self, size):
+        """One row per cluster and one column per marker."""
+        chunk, version = self._chunk()
+        labels = self._labels(version, self._check_size(size))
+        clustered = labels != -1
+        return chunk.loc[clustered, self.channels].groupby(
+            labels[clustered]).mean()
+
+    def _z_scores(self, size):
+        """The same, as the z-scores that utils.cluster_expression() uses."""
+        means = self._means(size)
+        if len(means) > 1:
+            means = ((means - means.mean()) / means.std()).fillna(0)
+        return means
+
+    def names(self, size):
+        """{cluster: its most distinctive markers}"""
+        return {
+            str(cluster): row.sort_values(ascending=False).index[:3].tolist()
+            for cluster, row in self._z_scores(size).iterrows()}
+
+    def _check_size(self, size):
+        cells = len(self._chunk()[0])
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            size = 0
+        if not 2 <= size <= cells:
+            raise UserError('The smallest cluster size must be a whole number '
+                            f'from 2 to {cells:,}.')
+        needed = cells * size * BYTES
+        if needed > memory():
+            raise UserError(
+                f'Clusters of at least {size:,} cells need about '
+                f'{needed / 1e9:,.0f} GB of memory for {cells:,} cells, more '
+                'than this computer has. Choose a smaller size.')
+        return size
+
+
+class Clusters(CellMap):
+
+    def __init__(self, session):
+        super().__init__(session, session.config.channelExclusionsClusteringQC)
         self.folder = os.path.join(self.config.outDir, 'metaQC')
         self.data_path = os.path.join(self.folder, 'QCData.parquet')
         self.first_folder = os.path.join(self.folder, 'chunk_1')
         self.embedding_path = os.path.join(self.first_folder, 'embedding.npy')
-        self.channels = [
-            channel for channel in session.abx_channels
-            if channel not in self.config.channelExclusionsClusteringQC]
 
     # --------------------------------------------------------------- status
 
@@ -231,50 +308,8 @@ class Clusters:
             filters.astype('u1').tobytes(),
         ))
 
-    def markers(self):
-        """n uint8 for each marker: its intensity, scaled to 0-255."""
-        chunk, _ = self._chunk()
-        return b''.join(
-            np.rint(np.nan_to_num(chunk[channel].to_numpy('float64')) * 255)
-            .clip(0, 255).astype('u1').tobytes()
-            for channel in self.channels)
-
-    @once_per_key(maxsize=16)
-    def _labels(self, version, size):
-        return np.asarray(
-            cluster_chunk(self._first_chunk(version), size), dtype='<i4')
-
-    def labels(self, size):
-        """n int32: the cluster of each cell; -1 for none."""
-        size = self._check_size(size)
-        return self._labels(self._chunk()[1], size).tobytes()
-
-    def names(self, size):
-        """{cluster: its most distinctive markers}, by the z-scores that
-        utils.cluster_expression() uses."""
-        chunk, version = self._chunk()
-        labels = self._labels(version, self._check_size(size))
-        clustered = labels != -1
-        if not self.channels:
-            return {}
-        means = chunk.loc[clustered, self.channels].groupby(
-            labels[clustered]).mean()
-        if len(means) > 1:
-            means = ((means - means.mean()) / means.std()).fillna(0)
-        return {
-            str(cluster): row.sort_values(ascending=False).index[:3].tolist()
-            for cluster, row in means.iterrows()}
-
-    def _check_size(self, size):
-        cells = len(self._chunk()[0])
-        try:
-            size = int(size)
-        except (TypeError, ValueError):
-            size = 0
-        if not 2 <= size <= cells:
-            raise UserError('The smallest cluster size must be a whole number '
-                            f'from 2 to {cells:,}.')
-        return size
+    def _cluster(self, version, size):
+        return cluster_chunk(self._first_chunk(version), size)
 
     # --------------------------------------------------------------- choices
 

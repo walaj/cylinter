@@ -8,11 +8,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import hdbscan
 import numpy as np
 import pandas as pd
 import pytest
 import tifffile
 import yaml
+from sklearn.manifold import TSNE
+from sklearn.metrics import silhouette_score
 
 from cylinter.config import Config
 from cylinter.modules.areaFilter import apply_area_cutoffs
@@ -925,3 +928,157 @@ def test_contrast_of_floating_point_images(gate_session):
     np.testing.assert_allclose(
         session.layer('s1', 'channel:CD3')['contrast'],
         [(low - offset) * factor, (high - offset) * factor])
+
+
+# --------------------------------------------------------------------------
+# clustering
+
+@pytest.fixture
+def embed_session(gate_session):
+    config = gate_session.config
+    config.normalizeTissueCounts = False
+    config.fracForEmbedding = 0.8
+    config.embeddingAlgorithm = 'TSNE'
+    config.colormapAnnotationClustering = 'Condition'
+    set_gates(gate_session)
+    gate_session.gates.save_classes(TYPES)
+    gate_session.apply('gating')
+    return Session(config, gate_session.config_path)
+
+
+def reference_clustering(session, size):
+    """What the clustering module did before it was split into functions."""
+    config = session.config
+    data = pd.read_parquet(session.checkpoint('gating'))
+    data = data.sample(frac=config.fracForEmbedding, replace=False,
+                       random_state=5).reset_index(drop=True)
+    embedding = TSNE(
+        n_components=2, perplexity=config.perplexity,
+        early_exaggeration=config.earlyExaggeration,
+        learning_rate=config.learningRateTSNE, metric=config.metric,
+        random_state=config.randomStateTSNE, init='pca', n_jobs=-1
+    ).fit_transform(data[['CD3', 'CD8']])
+    data['emb1'], data['emb2'] = embedding[:, 0], embedding[:, 1]
+    data['cluster_2d'] = hdbscan.HDBSCAN(
+        min_cluster_size=size).fit(data[['emb1', 'emb2']]).labels_
+    return data
+
+
+def test_clustering_preview_matches_module(embed_session):
+    session, embedding = embed_session, embed_session.embedding
+    assert embedding.version() is None
+    with pytest.raises(UserError):
+        embedding.save(30)  # nothing to look at yet
+    embedding.prepare()
+    info = embedding.info()
+    n = info['cells']
+    assert n == embedding.picked() < sum(embedding.sizes().values())
+    expected = reference_clustering(session, 30)
+
+    raw = embedding.cells()
+    assert len(raw) == n * 22 and len(embedding.markers()) == n * 2
+    places = np.frombuffer(raw, '<f4', n * 2).reshape(n, 2)
+    assert (places == expected[['emb1', 'emb2']].to_numpy('f4')).all()
+    xy = np.frombuffer(raw, '<f4', n * 2, offset=n * 8).reshape(n, 2)
+    assert (xy == expected[['X_centroid', 'Y_centroid']].to_numpy('f4')).all()
+    sample, kind, group = (
+        np.frombuffer(raw, '<u2', n, offset=n * (16 + 2 * i)) for i in range(3))
+    assert [info['samples'][i] for i in sample] == expected['Sample'].tolist()
+    assert [info['types'][i] if i < 65535 else 'unclassified'
+            for i in kind] == expected['class'].tolist()
+    assert info['annotation'] == {'name': 'Condition', 'values': ['A']}
+    assert not group.any()
+
+    labels = np.frombuffer(embedding.labels(30), '<i4')
+    assert (labels == expected['cluster_2d']).all()
+    result = embedding.sweep(30)
+    clustered = expected[expected['cluster_2d'] != -1]
+    assert result['clusters'] == clustered['cluster_2d'].nunique() >= 2
+    assert result['silhouette'] == pytest.approx(silhouette_score(
+        clustered[['emb1', 'emb2']], clustered['cluster_2d']), abs=1e-5)
+    summary = embedding.summary(30)
+    assert sorted(summary['order']) == sorted(set(labels.tolist()) - {-1})
+    assert summary['means']['0'][0] == pytest.approx(
+        clustered[clustered['cluster_2d'] == 0]['CD3'].mean(), abs=1e-4)
+
+    embedding.save(30)
+    assert embedding.is_saved(embedding.choices(session._read_report()))
+    outcome = session.apply('clustering')
+    assert outcome['clusters'] == result['clusters']
+    out = pd.read_parquet(session.checkpoint('clustering'))
+    pd.testing.assert_frame_equal(out[expected.columns], expected,
+                                  check_dtype=False, check_exact=True)
+    assert (session.config.outDir / 'clustering/2d/TSNE_30.png').exists()
+    assert (session.config.outDir / 'clustering/2d/TSNE_30_silho.pdf').exists()
+    assert session._output_status('clustering', {'clustering': [30]}) == 'done'
+
+
+def test_arrangement_is_kept_only_while_it_fits(embed_session):
+    session, embedding = embed_session, embed_session.embedding
+    embedding.prepare()
+    embedding.save(30)
+    first, shown = embedding.version(), embedding.describe()['version']
+    choices = embedding.choices(session._read_report())
+    time.sleep(0.01)
+    # new cell types leave the cells where they are, but are shown
+    session.gates.save_classes(TYPES[:1])
+    session.apply('gating')
+    assert embedding.version() == first
+    assert embedding.describe()['version'] != shown
+    assert embedding.info()['types'] and embedding.is_saved(choices)
+    # other settings or cells do not
+    session.config.perplexity += 1
+    assert embedding.version() is None and not embedding.is_saved(choices)
+    with pytest.raises(UserError):
+        session.apply('clustering')
+    session.config.perplexity -= 1
+    assert embedding.version() == first
+    path = session.checkpoint('gating')
+    pd.read_parquet(path).iloc[10:].to_parquet(path)
+    assert embedding.version() is None
+    embedding.prepare()
+    assert embedding.version() not in (None, first)
+    assert not embedding.is_saved(choices)  # look at the new clusters first
+
+
+def test_clustering_problems_are_explained(embed_session):
+    session, embedding = embed_session, embed_session.embedding
+    embedding.prepare()
+    for bad in (1, 'x', None, 10**6):
+        with pytest.raises(UserError):
+            embedding.save(bad)
+    with pytest.raises(UserError, match='smaller'):
+        embedding.save(embedding.info()['cells'])
+    (session.config.outDir / 'clustering/2d/embedding.npy').write_bytes(b'x')
+    assert embedding.version() is None  # writing was interrupted
+    session.config.samplesToRemoveClustering = ['s1', 's2']
+    with pytest.raises(UserError, match='no cells'):
+        Session(session.config, 'x').embedding.prepare()
+    session.config.dimensionEmbedding = 4
+    assert '2 or 3' in Session(session.config, 'x').embedding.blocker()
+
+
+def test_sizes_that_do_not_fit_in_memory_are_refused(
+        embed_session, monkeypatch):
+    embedding = embed_session.embedding
+    embedding.prepare()
+    monkeypatch.setattr('cylinter.web.clusters.memory', lambda: 1e6)
+    with pytest.raises(UserError, match='memory'):
+        embedding.labels(200)
+    assert embedding.labels(10)
+
+
+def test_clustering_in_three_dimensions(embed_session):
+    session = embed_session
+    session.config.dimensionEmbedding = 3
+    session.config.embeddingAlgorithm = 'UMAP'
+    session = Session(session.config, session.config_path)
+    embedding = session.embedding
+    embedding.prepare()
+    n = embedding.info()['cells']
+    assert len(embedding.cells()) == n * 26
+    embedding.save(30)
+    session.apply('clustering')
+    assert session._read_report()['clustering'] == {'MCS_3d': 30}
+    out = pd.read_parquet(session.checkpoint('clustering'))
+    assert {'emb3', 'cluster_3d'} <= set(out.columns)

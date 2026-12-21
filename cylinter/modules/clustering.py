@@ -45,93 +45,12 @@ from ..utils import (
 logger = logging.getLogger(__name__)
 
 
-def clustering(data, self, args):
+# The functions below are also used by the browser interface (cylinter/web).
 
-    print()
 
-    check, markers_filepath = input_check(self)
-    
-    # read marker metadata
-    markers, abx_channels = read_markers( 
-        markers_filepath=markers_filepath,
-        counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
-    )
+def sample_cells(data, self):
+    """Cells to embed, renumbered. Uses only the Sample column."""
 
-    # drop antibody channel exclusions for clustering
-    abx_channels = [
-        i for i in abx_channels if i not in self.channelExclusionsClustering
-    ]
-
-    # create N-dimensional clustering subdirectory if it hasn't already
-    dim_dir = os.path.join(
-            self.outDir, 'clustering', f'{self.dimensionEmbedding}d'
-        )
-    if not os.path.exists(dim_dir):
-        os.makedirs(dim_dir)
-
-    # read QC report
-    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
-    try:
-        qc_report = yaml.safe_load(open(report_path))
-        reload_report = False
-        if qc_report is None:
-            qc_report = {}
-            reload_report = True
-        if 'clustering' not in qc_report or qc_report['clustering'] is None:
-            qc_report['clustering'] = {}
-            reload_report = True
-        if reload_report:
-            qc_report_sorted = sort_qc_report(
-                qc_report, module='clustering', order=None
-            )
-            f = open(report_path, 'w')
-            yaml.dump(
-                qc_report_sorted, f, sort_keys=False, allow_unicode=False
-            )
-            qc_report = yaml.safe_load(open(report_path))
-    except:
-        logger.info(
-            'Aborting; QC report missing from CyLinter output directory. '
-            'Re-start pipeline from aggregateData module to '
-            'initialize QC report.'
-        )
-        sys.exit()
-    
-    def check_report_structure(report_path):
-        
-        expected = {
-            'MCS_2d': 1,
-            'MCS_3d': 1
-        }
-        
-        try:
-            with open(report_path, 'r') as file:
-                qc_report = yaml.safe_load(file)
-                clustering = qc_report.get('clustering')
-            
-            # check if top-level key is empty 
-            if clustering is None:
-                return False
-            
-            # check that subkeys match the expected structure
-            if (f'MCS_{self.dimensionEmbedding}d' not in 
-                    set(expected.keys())):
-                return False
-            
-            # check that value types are formatted correctly
-            for key, value in expected.items():
-                if key == f'MCS_{self.dimensionEmbedding}d':
-                    if not isinstance(clustering.get(key), type(value)):
-                        return False
-            
-            return True  # all checks pass
-        
-        except FileNotFoundError:
-            return False
-    
-    ###########################################################################
-    
     # recapitulate df index at the point of embedding
     data = data[~data['Sample'].isin(self.samplesToRemoveClustering)]
 
@@ -218,7 +137,14 @@ def clustering(data, self, args):
         )
 
     data = data.reset_index(drop=True)
-    print()
+
+    return data
+
+
+def embed_cells(data, self, abx_channels, dim_dir):
+    """Add emb1, emb2 (and emb3), computed or read from dim_dir.
+
+    Returns the data, the embedding and its columns of the data."""
 
     # if embedding has already been computed
     if os.path.exists(os.path.join(dim_dir, 'embedding.npy')):
@@ -335,6 +261,317 @@ def clustering(data, self, args):
             clustering_input = data[['emb1', 'emb2', 'emb3']]
         print()
 
+    return data, embedding, clustering_input
+
+
+def cluster_cells(clustering_input, MCS):
+    """HDBSCAN cluster of each cell; -1 if it belongs to none."""
+
+    clustering = hdbscan.HDBSCAN(
+        min_cluster_size=MCS,
+        min_samples=None,
+        metric='euclidean', alpha=1.0, p=None,
+        algorithm='best', leaf_size=40,
+        memory=Memory(location=None),
+        approx_min_span_tree=True,
+        gen_min_span_tree=False,
+        core_dist_n_jobs=-1,
+        cluster_selection_method='eom',
+        allow_single_cluster=False,
+        prediction_data=False,
+        match_reference_implementation=False).fit(clustering_input)
+
+    return clustering.labels_
+
+
+def plot_silhouette(clustering_input, cluster_labels, MCS, self):
+    """Returns None if there are fewer than two clusters."""
+
+    silho_input = clustering_input.copy()
+    silho_input[f'cluster_{self.dimensionEmbedding}d'] = cluster_labels
+
+    # Remove noise points
+    silho_input = silho_input[
+        silho_input[f'cluster_{self.dimensionEmbedding}d'] != -1
+    ]
+
+    # Require at least two non-noise clusters for silhouette analysis
+    labels = silho_input[f'cluster_{self.dimensionEmbedding}d'].unique()
+
+    if len(labels) < 2:
+        logger.info(
+            f"Skipping silhouette plot: only {len(labels)} non-noise cluster(s)."
+        )
+        return
+
+    # subsample clustered data for silhouette analysis
+    n = min(50000, len(silho_input))
+    silho_subset = silho_input.sample(
+        n=n,
+        random_state=0
+    )
+
+    cmap = categorical_cmap(
+        numUniqueSamples=len(
+            silho_input[
+                f'cluster_{self.dimensionEmbedding}d'].unique()),
+        numCatagories=10, cmap='tab10', continuous=False
+    )
+
+    cluster_centers = pd.DataFrame(
+        index=sorted(silho_subset[
+            f'cluster_{self.dimensionEmbedding}d'].unique())
+    )
+
+    embed_cols = [i for i in silho_subset.columns if 'emb' in i]
+    for clus in sorted(silho_subset[
+            f'cluster_{self.dimensionEmbedding}d'].unique()):
+        group = silho_subset[
+            silho_subset[
+                f'cluster_{self.dimensionEmbedding}d'] == clus]
+        for emb_dim in embed_cols:
+            emb_mean = group[emb_dim].mean()
+            cluster_centers.loc[clus, emb_dim] = emb_mean
+
+    n_clusters = len(cluster_centers.index.unique())
+
+    silhouette_spacer = 1000
+
+    if self.dimensionEmbedding == 2:
+        sns.set_style('darkgrid')
+        fig_silho, (ax1_silho, ax2_silho) = plt.subplots(1, 2)
+        fig_silho.set_size_inches(18, 7)
+    elif self.dimensionEmbedding == 3:
+        sns.set_style('darkgrid')
+        fig_silho = plt.figure(figsize=(18, 7))
+        gs = plt.GridSpec(1, 2, figure=fig_silho)
+        ax1_silho = fig_silho.add_subplot(
+            gs[0, 0], projection=None
+        )
+        ax2_silho = fig_silho.add_subplot(
+            gs[0, 1], projection='3d'
+        )
+
+    ax1_silho.set_xlim([-1, 1])
+
+    ax1_silho.set_ylim(
+        [0, 
+         len(silho_subset) + (n_clusters + 1) * silhouette_spacer]
+    )
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=RuntimeWarning,
+            module=r"sklearn\.utils\.extmath"
+        )
+        sample_silhouette_values = silhouette_samples(
+            silho_subset[embed_cols], 
+            silho_subset[f'cluster_{self.dimensionEmbedding}d']
+        )
+
+    y_lower = silhouette_spacer
+    for i in cluster_centers.index.unique():
+
+        ith_cluster_silhouette_values = (
+            sample_silhouette_values[silho_subset[
+                f'cluster_{self.dimensionEmbedding}d'] == i]
+        )
+        ith_cluster_silhouette_values.sort()
+
+        size_cluster_i = ith_cluster_silhouette_values.shape[0]
+
+        y_upper = y_lower + size_cluster_i
+
+        color = cmap.colors[i]
+
+        ax1_silho.fill_betweenx(
+            np.arange(y_lower, y_upper), 0, 
+            ith_cluster_silhouette_values,
+            facecolor=color, edgecolor=color, alpha=0.7
+        )
+
+        ax1_silho.text(
+            0.0, y_lower + 0.5 * size_cluster_i, str(i),
+            fontdict={'size': 20 / np.log(n_clusters)}
+        )
+
+        # compute the new y_lower for next plot
+        y_lower = y_upper + silhouette_spacer
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=RuntimeWarning,
+            module=r"sklearn\.utils\.extmath"
+        )
+        silhouette_avg = silhouette_score(
+            silho_subset[embed_cols], 
+            silho_subset[f'cluster_{self.dimensionEmbedding}d']
+        )
+
+    ax1_silho.set_title('Silhouette Plot')
+    ax1_silho.set_xlabel('Silhouette Coefficients')
+    ax1_silho.set_ylabel('Cluster label')
+
+    ax1_silho.axvline(
+        x=silhouette_avg, color='r', lw=0.75, linestyle='--'
+    )
+
+    ax1_silho.set_yticks([])
+
+    if self.dimensionEmbedding == 2:
+        ax2_silho.scatter(
+            silho_subset['emb1'], silho_subset['emb2'], marker='.',
+            s=30, edgecolor='k', lw=0, alpha=1.0,
+            c=[cmap.colors[i] for i in
+               silho_subset[f'cluster_{self.dimensionEmbedding}d']]
+        )
+
+        ax2_silho.scatter(
+            cluster_centers['emb1'], cluster_centers['emb2'],
+            marker='o', c='white', alpha=1, s=125, edgecolor='k'
+        )
+
+        for i in cluster_centers.iterrows():
+            ax2_silho.scatter(
+                i[1]['emb1'], i[1]['emb2'], marker='$%d$' % i[0],
+                alpha=1, s=40, edgecolor='k'
+            )
+
+    elif self.dimensionEmbedding == 3:
+        ax2_silho.scatter(
+            silho_subset['emb1'], silho_subset['emb2'],
+            silho_subset['emb3'], marker='.', s=30, edgecolor='k',
+            lw=0, alpha=1.0,
+            c=[cmap.colors[i] for i in
+               silho_subset[f'cluster_{self.dimensionEmbedding}d']]
+        )
+
+        ax2_silho.scatter(
+            cluster_centers['emb1'], cluster_centers['emb2'],
+            cluster_centers['emb3'], marker='o', c='white',
+            alpha=1, s=125, edgecolor='k'
+        )
+
+        for i in cluster_centers.iterrows():
+            ax2_silho.scatter(
+                i[1]['emb1'], i[1]['emb2'], i[1]['emb3'],
+                marker='$%d$' % i[0], zorder=100, alpha=1, s=40,
+                edgecolor='k'
+            )
+
+    ax2_silho.set_title('Clustering')
+    ax2_silho.set_xlabel('Feature Space 1')
+    ax2_silho.set_ylabel('Feature Space 2')
+
+    total_clusters = len(
+        silho_input[f'cluster_{self.dimensionEmbedding}d'].unique()
+    )
+
+    fig_silho.suptitle(
+        ('MCS=%d, average silhouette score for %d/%d clusters '
+         'in silhouette data subset is %f'
+         % (MCS, n_clusters, total_clusters, silhouette_avg)),
+        fontsize=14, fontweight='bold'
+    )
+
+    return fig_silho
+
+
+def clustering(data, self, args):
+
+    print()
+
+    check, markers_filepath = input_check(self)
+    
+    # read marker metadata
+    markers, abx_channels = read_markers( 
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude, data=None
+    )
+
+    # drop antibody channel exclusions for clustering
+    abx_channels = [
+        i for i in abx_channels if i not in self.channelExclusionsClustering
+    ]
+
+    # create N-dimensional clustering subdirectory if it hasn't already
+    dim_dir = os.path.join(
+            self.outDir, 'clustering', f'{self.dimensionEmbedding}d'
+        )
+    if not os.path.exists(dim_dir):
+        os.makedirs(dim_dir)
+
+    # read QC report
+    report_path = os.path.join(self.outDir, 'cylinter_report.yml')
+    try:
+        qc_report = yaml.safe_load(open(report_path))
+        reload_report = False
+        if qc_report is None:
+            qc_report = {}
+            reload_report = True
+        if 'clustering' not in qc_report or qc_report['clustering'] is None:
+            qc_report['clustering'] = {}
+            reload_report = True
+        if reload_report:
+            qc_report_sorted = sort_qc_report(
+                qc_report, module='clustering', order=None
+            )
+            f = open(report_path, 'w')
+            yaml.dump(
+                qc_report_sorted, f, sort_keys=False, allow_unicode=False
+            )
+            qc_report = yaml.safe_load(open(report_path))
+    except:
+        logger.info(
+            'Aborting; QC report missing from CyLinter output directory. '
+            'Re-start pipeline from aggregateData module to '
+            'initialize QC report.'
+        )
+        sys.exit()
+    
+    def check_report_structure(report_path):
+        
+        expected = {
+            'MCS_2d': 1,
+            'MCS_3d': 1
+        }
+        
+        try:
+            with open(report_path, 'r') as file:
+                qc_report = yaml.safe_load(file)
+                clustering = qc_report.get('clustering')
+            
+            # check if top-level key is empty 
+            if clustering is None:
+                return False
+            
+            # check that subkeys match the expected structure
+            if (f'MCS_{self.dimensionEmbedding}d' not in 
+                    set(expected.keys())):
+                return False
+            
+            # check that value types are formatted correctly
+            for key, value in expected.items():
+                if key == f'MCS_{self.dimensionEmbedding}d':
+                    if not isinstance(clustering.get(key), type(value)):
+                        return False
+            
+            return True  # all checks pass
+        
+        except FileNotFoundError:
+            return False
+    
+    ###########################################################################
+    
+    data = sample_cells(data, self)
+    print()
+
+    data, embedding, clustering_input = embed_cells(
+        data, self, abx_channels, dim_dir)
+
     # define the point size for cells in the embedding
     if len(data) >= 20000:
         point_size = 5000 / len(data)
@@ -450,217 +687,21 @@ def clustering(data, self, args):
             # prevent accumulation of matplotlib figures during GUI exploration
             plt.close('all')
 
-            clustering = hdbscan.HDBSCAN(
-                min_cluster_size=MCS,
-                min_samples=None,
-                metric='euclidean', alpha=1.0, p=None,
-                algorithm='best', leaf_size=40,
-                memory=Memory(location=None),
-                approx_min_span_tree=True,
-                gen_min_span_tree=False,
-                core_dist_n_jobs=-1,
-                cluster_selection_method='eom',
-                allow_single_cluster=False,
-                prediction_data=False,
-                match_reference_implementation=False).fit(clustering_input)
+            cluster_labels = cluster_cells(clustering_input, MCS)
 
-            data[f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
+            data[f'cluster_{self.dimensionEmbedding}d'] = cluster_labels
 
             logger.info(
-                f'min_cluster_size = {MCS} {np.unique(clustering.labels_)}'
+                f'min_cluster_size = {MCS} {np.unique(cluster_labels)}'
             )
 
             ###################################################
             # plot silhouette scores
 
-            silho_input = clustering_input.copy()
-            silho_input[f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
-
-            # Remove noise points
-            silho_input = silho_input[
-                silho_input[f'cluster_{self.dimensionEmbedding}d'] != -1
-            ]
-
-            # Require at least two non-noise clusters for silhouette analysis
-            labels = silho_input[f'cluster_{self.dimensionEmbedding}d'].unique()
-
-            if len(labels) < 2:
-                logger.info(
-                    f"Skipping silhouette plot: only {len(labels)} non-noise cluster(s)."
-                )
+            fig_silho = plot_silhouette(
+                clustering_input, cluster_labels, MCS, self)
+            if fig_silho is None:
                 return
-
-            # subsample clustered data for silhouette analysis
-            n = min(50000, len(silho_input))
-            silho_subset = silho_input.sample(
-                n=n,
-                random_state=0
-            )
-
-            cmap = categorical_cmap(
-                numUniqueSamples=len(
-                    silho_input[
-                        f'cluster_{self.dimensionEmbedding}d'].unique()),
-                numCatagories=10, cmap='tab10', continuous=False
-            )
-
-            cluster_centers = pd.DataFrame(
-                index=sorted(silho_subset[
-                    f'cluster_{self.dimensionEmbedding}d'].unique())
-            )
-            
-            embed_cols = [i for i in silho_subset.columns if 'emb' in i]
-            for clus in sorted(silho_subset[
-                    f'cluster_{self.dimensionEmbedding}d'].unique()):
-                group = silho_subset[
-                    silho_subset[
-                        f'cluster_{self.dimensionEmbedding}d'] == clus]
-                for emb_dim in embed_cols:
-                    emb_mean = group[emb_dim].mean()
-                    cluster_centers.loc[clus, emb_dim] = emb_mean
-
-            n_clusters = len(cluster_centers.index.unique())
-
-            silhouette_spacer = 1000
-
-            if embedding.shape[1] == 2:
-                sns.set_style('darkgrid')
-                fig_silho, (ax1_silho, ax2_silho) = plt.subplots(1, 2)
-                fig_silho.set_size_inches(18, 7)
-            elif embedding.shape[1] == 3:
-                sns.set_style('darkgrid')
-                fig_silho = plt.figure(figsize=(18, 7))
-                gs = plt.GridSpec(1, 2, figure=fig_silho)
-                ax1_silho = fig_silho.add_subplot(
-                    gs[0, 0], projection=None
-                )
-                ax2_silho = fig_silho.add_subplot(
-                    gs[0, 1], projection='3d'
-                )
-
-            ax1_silho.set_xlim([-1, 1])
-
-            ax1_silho.set_ylim(
-                [0, 
-                 len(silho_subset) + (n_clusters + 1) * silhouette_spacer]
-            )
-
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    category=RuntimeWarning,
-                    module=r"sklearn\.utils\.extmath"
-                )
-                sample_silhouette_values = silhouette_samples(
-                    silho_subset[embed_cols], 
-                    silho_subset[f'cluster_{self.dimensionEmbedding}d']
-                )
-
-            y_lower = silhouette_spacer
-            for i in cluster_centers.index.unique():
-
-                ith_cluster_silhouette_values = (
-                    sample_silhouette_values[silho_subset[
-                        f'cluster_{self.dimensionEmbedding}d'] == i]
-                )
-                ith_cluster_silhouette_values.sort()
-
-                size_cluster_i = ith_cluster_silhouette_values.shape[0]
-
-                y_upper = y_lower + size_cluster_i
-
-                color = cmap.colors[i]
-
-                ax1_silho.fill_betweenx(
-                    np.arange(y_lower, y_upper), 0, 
-                    ith_cluster_silhouette_values,
-                    facecolor=color, edgecolor=color, alpha=0.7
-                )
-
-                ax1_silho.text(
-                    0.0, y_lower + 0.5 * size_cluster_i, str(i),
-                    fontdict={'size': 20 / np.log(n_clusters)}
-                )
-
-                # compute the new y_lower for next plot
-                y_lower = y_upper + silhouette_spacer
-
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    category=RuntimeWarning,
-                    module=r"sklearn\.utils\.extmath"
-                )
-                silhouette_avg = silhouette_score(
-                    silho_subset[embed_cols], 
-                    silho_subset[f'cluster_{self.dimensionEmbedding}d']
-                )
-
-            ax1_silho.set_title('Silhouette Plot')
-            ax1_silho.set_xlabel('Silhouette Coefficients')
-            ax1_silho.set_ylabel('Cluster label')
-
-            ax1_silho.axvline(
-                x=silhouette_avg, color='r', lw=0.75, linestyle='--'
-            )
-
-            ax1_silho.set_yticks([])
-
-            if embedding.shape[1] == 2:
-                ax2_silho.scatter(
-                    silho_subset['emb1'], silho_subset['emb2'], marker='.',
-                    s=30, edgecolor='k', lw=0, alpha=1.0,
-                    c=[cmap.colors[i] for i in
-                       silho_subset[f'cluster_{self.dimensionEmbedding}d']]
-                )
-
-                ax2_silho.scatter(
-                    cluster_centers['emb1'], cluster_centers['emb2'],
-                    marker='o', c='white', alpha=1, s=125, edgecolor='k'
-                )
-
-                for i in cluster_centers.iterrows():
-                    ax2_silho.scatter(
-                        i[1]['emb1'], i[1]['emb2'], marker='$%d$' % i[0],
-                        alpha=1, s=40, edgecolor='k'
-                    )
-
-            elif embedding.shape[1] == 3:
-                ax2_silho.scatter(
-                    silho_subset['emb1'], silho_subset['emb2'],
-                    silho_subset['emb3'], marker='.', s=30, edgecolor='k',
-                    lw=0, alpha=1.0,
-                    c=[cmap.colors[i] for i in
-                       silho_subset[f'cluster_{self.dimensionEmbedding}d']]
-                )
-
-                ax2_silho.scatter(
-                    cluster_centers['emb1'], cluster_centers['emb2'],
-                    cluster_centers['emb3'], marker='o', c='white',
-                    alpha=1, s=125, edgecolor='k'
-                )
-
-                for i in cluster_centers.iterrows():
-                    ax2_silho.scatter(
-                        i[1]['emb1'], i[1]['emb2'], i[1]['emb3'],
-                        marker='$%d$' % i[0], zorder=100, alpha=1, s=40,
-                        edgecolor='k'
-                    )
-
-            ax2_silho.set_title('Clustering')
-            ax2_silho.set_xlabel('Feature Space 1')
-            ax2_silho.set_ylabel('Feature Space 2')
-
-            total_clusters = len(
-                silho_input[f'cluster_{self.dimensionEmbedding}d'].unique()
-            )
-
-            fig_silho.suptitle(
-                ('MCS=%d, average silhouette score for %d/%d clusters '
-                 'in silhouette data subset is %f'
-                 % (MCS, n_clusters, total_clusters, silhouette_avg)),
-                fontsize=14, fontweight='bold'
-            )
 
             # show silhouette plot after cluster widget
             # is added to Napari window (below)
@@ -1190,8 +1231,7 @@ def clustering(data, self, args):
             )
             cluster_layout.addWidget(cluster_canvas)
 
-            if len(labels) >= 2:
-                fig_silho.show()
+            fig_silho.show()
 
             if embedding.shape[1] == 2:
 
@@ -1485,33 +1525,19 @@ def clustering(data, self, args):
             print()
             for i in rnge:
 
-                clustering = hdbscan.HDBSCAN(
-                    min_cluster_size=i,
-                    min_samples=None,
-                    metric='euclidean', alpha=1.0, p=None,
-                    algorithm='best', leaf_size=40,
-                    memory=Memory(
-                        location=None),
-                    approx_min_span_tree=True,
-                    gen_min_span_tree=False,
-                    core_dist_n_jobs=-1,
-                    cluster_selection_method='eom',
-                    allow_single_cluster=False,
-                    prediction_data=False,
-                    match_reference_implementation=False).fit(
-                        clustering_input)
+                labels = cluster_cells(clustering_input, i)
 
                 data[f'cluster_{self.dimensionEmbedding}d'] = (
-                    clustering.labels_
+                    labels
                 )
 
                 logger.info(
-                    f'min_cluster_size = {i} {np.unique(clustering.labels_)}'
+                    f'min_cluster_size = {i} {np.unique(labels)}'
                 )
 
                 silho_input = clustering_input.copy()
                 silho_input[
-                    f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
+                    f'cluster_{self.dimensionEmbedding}d'] = labels
                 silho_input = silho_input[
                     silho_input[f'cluster_{self.dimensionEmbedding}d'] != -1
                 ]
@@ -1612,20 +1638,8 @@ def clustering(data, self, args):
 
     logger.info(f'Applying saved minimum cluster size: {final_mcs_entry}')
 
-    clustering = hdbscan.HDBSCAN(
-        min_cluster_size=final_mcs_entry,
-        min_samples=None,
-        metric='euclidean', alpha=1.0, p=None,
-        algorithm='best', leaf_size=40,
-        memory=Memory(location=None),
-        approx_min_span_tree=True,
-        gen_min_span_tree=False,
-        core_dist_n_jobs=-1,
-        cluster_selection_method='eom',
-        allow_single_cluster=False,
-        prediction_data=False,
-        match_reference_implementation=False).fit(clustering_input)
-    data[f'cluster_{self.dimensionEmbedding}d'] = clustering.labels_
+    labels = cluster_cells(clustering_input, final_mcs_entry)
+    data[f'cluster_{self.dimensionEmbedding}d'] = labels
 
     data = reorganize_dfcolumns(data, markers, self.dimensionEmbedding, self)
 

@@ -144,6 +144,13 @@ export class Viewer {
     this.draw();
   }
 
+  // new places for the same cells
+  movePoints(xy) {
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.buffers[0]);
+    this.gl.bufferData(this.gl.ARRAY_BUFFER, xy, this.gl.DYNAMIC_DRAW);
+    this.draw();
+  }
+
   // cells are sorted by value: [first, last) is kept, as is anything past `valid`
   setKept(first, last) {
     Object.assign(this.points, { first, last });

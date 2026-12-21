@@ -1,5 +1,6 @@
 import { CellTypes, OTHER, typeColor } from './celltypes.js';
 import { Clusters } from './clusters.js';
+import { Embedding } from './embedding.js';
 import { Histogram, LOW } from './histogram.js';
 import { Regions } from './regions.js';
 import { Viewer } from './viewer.js';
@@ -84,6 +85,10 @@ const stepInfo = (name = step) => state.steps.find(s => s.name === name);
 const itemInfo = () => stepInfo()?.items.find(s => s.name === item);
 const onRegions = () => stepInfo()?.kind === 'regions';
 const onClusters = () => stepInfo()?.kind === 'clusters';
+const onEmbedding = () => stepInfo()?.kind === 'embedding';
+// steps with a map of cells: one set of choices, but any sample can be looked at
+const onMap = () => onClusters() || onEmbedding();
+const cellMap = () => (onEmbedding() ? embedding : clusters);
 const byPercentile = () => stepInfo()?.kind === 'percentiles';
 const onContrast = () => stepInfo()?.kind === 'contrast';
 const CELL_TYPES = 'Cell types';  // the item after the markers in the gating step
@@ -130,10 +135,9 @@ function renderNavigation() {
   const off = stepInfo()?.kind === 'gates' && !gatingOn();
   $('items').closest('section').hidden = off;
   $('items-title').textContent = byPercentile() ? 'Markers, in order' : onContrast() ? 'Channels' : gatingOn() ? 'Markers' : 'Samples';
-  // the cluster check has one set of choices, but any sample can be looked at
-  const items = onClusters() ? stepInfo().samples.map(name => ({ name })) : stepInfo()?.items || [];
+  const items = onMap() ? stepInfo().samples.map(name => ({ name })) : stepInfo()?.items || [];
   $('items').replaceChildren(...items.map(s => {
-    if (onClusters()) {
+    if (onMap()) {
       const button = element('button', { onclick: () => open(step, item, s.name) }, element('span', { textContent: s.name }));
       if (s.name === sample) button.setAttribute('aria-current', 'true');
       return element('li', {}, button);
@@ -163,7 +167,7 @@ function renderActions() {
   $('apply').title = left ? `${left} still to save` : '';
   if (info?.clustering && !info.clustering.on && !applying) $('apply').textContent = 'Skip cluster check';
   if (info?.gating && !info.gating.on && !applying) $('apply').textContent = 'Skip gating';
-  $('save').textContent = onRegions() ? 'Save regions' : onClusters() ? 'Save settings'
+  $('save').textContent = onRegions() ? 'Save regions' : onClusters() ? 'Save settings' : onEmbedding() ? 'Save clusters'
     : onContrast() ? 'Save levels' : onTypes() ? 'Save cell types' : onGate() ? 'Save gate' : 'Save cutoffs';
   $('save').disabled = busy || !cells || !(onRegions() ? selection : chosen);
   const ungated = onGate() ? Object.entries(itemInfo().cutoffs).filter(([name, gate]) => gate === null && name !== sample).length : 0;
@@ -172,21 +176,21 @@ function renderActions() {
   $('save-rest').textContent = `Save for ${ungated} more sample${ungated > 1 ? 's' : ''} too`;
   $('undo').disabled = busy || !(onRegions() ? selection?.canUndo : undo.length);
   $('suggest').disabled = !cells || !suggested;
-  $('suggest').textContent = byPercentile() ? 'Keep all' : onClusters() ? 'Reset' : onContrast() ? 'Automatic' : 'Use suggested';
-  $('suggest').title = onClusters() ? 'Go back to the starting settings' : byPercentile() ? '' : onContrast() ? 'Fit the levels to this sample' : 'Use what the mixture model suggests';
+  $('suggest').textContent = byPercentile() ? 'Keep all' : onMap() ? 'Reset' : onContrast() ? 'Automatic' : 'Use suggested';
+  $('suggest').title = onMap() ? 'Go back to the starting settings' : byPercentile() ? '' : onContrast() ? 'Fit the levels to this sample' : 'Use what the mixture model suggests';
   for (const [id, name] of [['lower', 'Lower'], ['upper', 'Upper']]) {
     $(id).previousElementSibling.textContent = onClusters()
       ? (id === 'lower' ? 'Keep above, %' : 'Remove below, %') : onContrast() ? (id === 'lower' ? 'Black level' : 'White level') : onGate() ? 'Gate' : `${name} ${byPercentile() ? 'percentile' : 'cutoff'}`;
   }
   $('lower').disabled = $('upper').disabled = !cells;
-  $('cluster-size').disabled = !chosen;
+  $('cluster-size').disabled = !chosen || busy;
   if (onRegions()) renderRegions();
 }
 
 // the sample on which to look at a marker or channel first
 function sampleFor(s, inStep = step) {
   const { kind, samples } = stepInfo(inStep);
-  if (!['percentiles', 'clusters', 'contrast', 'gates'].includes(kind)) return s.name;
+  if (!['percentiles', 'clusters', 'contrast', 'gates', 'embedding'].includes(kind)) return s.name;
   if (kind === 'contrast') return s.sample;
   const ungated = kind === 'gates' && s.name !== CELL_TYPES && stepInfo(inStep).gating.on &&
     samples.find(name => s.cutoffs[name] === null);
@@ -196,7 +200,7 @@ function sampleFor(s, inStep = step) {
 function openStep(name) {
   const { items, samples, kind } = stepInfo(name);
   const firstOpen = (items.find(s => !s.saved) || items[0])?.name || null;
-  if (['percentiles', 'clusters', 'contrast', 'gates'].includes(kind)) {
+  if (['percentiles', 'clusters', 'contrast', 'gates', 'embedding'].includes(kind)) {
     const next = items.find(s => s.name === (name === step ? item : firstOpen)) || items[0];
     open(name, next?.name || null, next ? sampleFor(next, name) : samples[0]);
     return;
@@ -221,11 +225,14 @@ async function open(newStep, newItem, newSample) {
   if (item && (pruning || gate || contrast)) marker = state.markers.includes(item) ? item : '';
   if (types) marker = '';
   const drawing = onRegions();
-  const clustering = onClusters();
-  for (const id of ['cluster-chart', 'cluster-size-row']) $(id).hidden = !clustering;
-  for (const id of ['map', 'colors-section', 'cluster-setup']) $(id).hidden = true;  // until loaded
-  $('histogram').hidden = clustering;
-  document.body.classList.remove('clusters', 'setup');
+  const grouping = onMap();
+  $('cluster-chart').hidden = !onClusters();
+  $('sweep-chart').hidden = $('heatmap').hidden = !onEmbedding();
+  $('cluster-size-row').hidden = !grouping;
+  $('skip-clusters').hidden = !onClusters();
+  for (const id of ['map', 'colors-section', 'cluster-setup', 'sweep', 'turn']) $(id).hidden = true;  // until loaded
+  $('histogram').hidden = grouping;
+  document.body.classList.remove('clusters', 'embedding', 'setup');
   document.body.classList.toggle('regions', drawing);
   document.body.classList.toggle('contrast', contrast);
   document.body.classList.toggle('gates', gate);
@@ -242,7 +249,7 @@ async function open(newStep, newItem, newSample) {
   regions.setTool('move');
   applySettings();
   viewer.setPoints(new Float32Array(), new Float64Array(), 0, [0, 1]);
-  clusters.here = null;
+  clusters.here = embedding.here = null;
   histogram.draw();
   $('lower').value = $('upper').value = '';
   $('counts').textContent = item && sample ? (contrast ? 'Loading image…' : 'Loading cells…') : pruning ? 'There are no markers to prune, so this step keeps every cell.' : 'No samples are listed in samplesForROISelection, so this step keeps every cell.';
@@ -267,8 +274,8 @@ async function open(newStep, newItem, newSample) {
     }
     return;
   }
-  if (clustering) {
-    for (const result of await Promise.allSettled([image, openClusters(token)])) {
+  if (grouping) {
+    for (const result of await Promise.allSettled([image, onClusters() ? openClusters(token) : openEmbedding(token)])) {
       if (result.status === 'rejected' && current()) { fail(result.reason); break; }
     }
     return;
@@ -369,6 +376,7 @@ function toPercentile(value, side) {
 
 function setCutoffs(cutoffs, isEdit = true) {
   if (onClusters()) { setClusters(cutoffs, isEdit); return; }
+  if (onEmbedding()) { setSize(cutoffs, isEdit); return; }
   if (onContrast()) { setLevels(cutoffs, isEdit); return; }
   if (onTypes()) { setTypes(cutoffs, isEdit); return; }
   chosen = cutoffs;
@@ -486,12 +494,12 @@ addEventListener('keydown', e => {
       .find(t => t.getClientRects().length && !t.disabled);
     if (target) act = () => { if (field) field.blur(); target.click(); };  // blur commits a typed number
   } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-    // the cluster check lists samples, although it has a single item
-    const names = onClusters() ? stepInfo().samples : (stepInfo()?.items || []).map(s => s.name);
-    const next = names[names.indexOf(onClusters() ? sample : item) + (e.key === 'ArrowUp' ? -1 : 1)];
+    // steps with a map list samples, although they have a single item
+    const names = onMap() ? stepInfo().samples : (stepInfo()?.items || []).map(s => s.name);
+    const next = names[names.indexOf(onMap() ? sample : item) + (e.key === 'ArrowUp' ? -1 : 1)];
     if (next) {
       act = () => {
-        open(step, onClusters() ? item : next, onClusters() ? next : sampleFor(stepInfo().items.find(s => s.name === next)));
+        open(step, onMap() ? item : next, onMap() ? next : sampleFor(stepInfo().items.find(s => s.name === next)));
         document.querySelector('#items [aria-current]')?.scrollIntoView({ block: 'nearest' });
       };
     }
@@ -500,7 +508,7 @@ addEventListener('keydown', e => {
     const next = samples[samples.indexOf(sample) + (e.key === 'ArrowLeft' ? -1 : 1)];
     if (next) act = () => open(step, item, next);
   } else if ('+=-'.includes(e.key)) act = () => $(e.key === '-' ? 'zoom-out' : 'zoom-in').click();
-  else if (e.key === 'Escape' && onClusters() && clusters.selected) act = () => clusters.selectCluster(null);
+  else if (e.key === 'Escape' && onMap() && cellMap().selected) act = () => cellMap().selectCluster(null);
   if (!act) return;
   e.preventDefault();
   if (regions.draft && !/^[fkxo+=-]$/i.test(e.key)) say(UNFINISHED);
@@ -522,6 +530,9 @@ async function save(rest = false) {
     } else if (onClusters()) {
       state = await post(['clusters', 'settings'], { size: cutoffs[0], clean: cutoffs[1], noisy: cutoffs[2] });
       if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
+    } else if (onEmbedding()) {
+      state = await post(['embedding', 'settings'], { size: cutoffs[0] });
+      if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
     } else if (onContrast()) {
       state = await post(['contrast', savedItem], { lower: cutoffs[0], upper: cutoffs[1] });
       if (same(drafts.get(draftKey(savedItem, savedStep)), cutoffs)) drafts.delete(draftKey(savedItem, savedStep));
@@ -539,7 +550,7 @@ async function save(rest = false) {
       const key = draftKey(savedItem, savedStep), draft = drafts.get(key);
       if (same(draft, cutoffs)) drafts.delete(key);
     }
-    say(savedStep === 'metaQC' ? 'Saved.' : `Saved ${savedItem}${savedStep === 'gating' && savedItem !== CELL_TYPES && !rest ? ` in ${savedSample}` : ''}.`);
+    say(['metaQC', 'clustering'].includes(savedStep) ? 'Saved.' : `Saved ${savedItem}${savedStep === 'gating' && savedItem !== CELL_TYPES && !rest ? ` in ${savedSample}` : ''}.`);
     renderNavigation();
     if (step !== savedStep || item !== savedItem || sample !== savedSample) return;
     const { items } = stepInfo(), here = items.findIndex(s => s.name === item);
@@ -768,37 +779,49 @@ function showSetup([title, ...lines], ...buttons) {
 
 // ------------------------------------------------------------- cluster check
 
+const mapViewer = new Viewer($('map-view'), { onView: () => {}, onTileError: () => {} });
 const clusters = new Clusters({
-  map: $('map-view'), overlay: $('map-overlay'), chart: $('cluster-chart'), tissue: viewer,
+  map: mapViewer, overlay: $('map-overlay'), chart: $('cluster-chart'), tissue: viewer,
   onStart: () => remember(),
   onCutoffs: ([clean, noisy]) => setCutoffs([chosen[0], clean, noisy]),
   onSelect: () => renderColors(),
 });
-let clustersFor = '';    // version of the cells that are loaded
+let mapFor = '';         // step and version of the cells that are on the map
 let labelsFor = null;    // the cluster size that they were clustered with
 let clusterRequest = 0;
+
+const usualSize = cells => Math.round(Math.max(5, Math.min(200, cells / 50, 2e8 / cells)));
+
+// put the step's cells on the map; false if another step was opened meanwhile
+async function loadMap(version, token) {
+  const at = stepInfo().kind, map = cellMap(), key = `${at} ${version}`;
+  const show = () => {
+    document.body.classList.add(at);
+    $('map').hidden = $('colors-section').hidden = false;
+  };
+  $('counts').textContent = 'Loading cells…';
+  if (mapFor !== key) {
+    const [about, buffer] = await Promise.all([
+      getJSON(at, 'info'), request(url(at, 'cells')).then(r => r.arrayBuffer()),
+    ]);
+    if (token !== loading) return false;
+    show();
+    map.load(about, buffer, Object.fromEntries(state.steps.map(s => [s.name, s.label])));
+    [mapFor, labelsFor] = [key, null];
+    request(url(at, 'markers')).then(r => r.arrayBuffer()).then(markers => {
+      if (mapFor === key) map.setMarkers(markers);
+    }).catch(fail);
+  }
+  show();
+  map.showSample(sample);
+  return true;
+}
 
 async function openClusters(token) {
   const info = stepInfo().clustering;
   if (!info.on || info.nothing || !info.version) { showClusterSetup(info); return; }
-  $('counts').textContent = 'Loading cells…';
-  if (clustersFor !== info.version) {
-    const [about, buffer] = await Promise.all([
-      getJSON('clusters', 'info'), request(url('clusters', 'cells')).then(r => r.arrayBuffer()),
-    ]);
-    if (token !== loading) return;
-    document.body.classList.add('clusters');
-    $('map').hidden = false;
-    clusters.load(about, buffer, Object.fromEntries(state.steps.map(s => [s.name, s.label])));
-    [clustersFor, labelsFor] = [info.version, null];
-    request(url('clusters', 'markers')).then(r => r.arrayBuffer()).then(markers => {
-      if (clustersFor === about.version) { clusters.setMarkers(markers); }
-    }).catch(fail);
-  }
-  document.body.classList.add('clusters');
-  $('map').hidden = $('colors-section').hidden = false;
-  clusters.showSample(sample);
-  suggested = [Math.min(200, Math.max(5, Math.round(clusters.info.cells / 50))), 1, 1];
+  if (!await loadMap(info.version, token)) return;
+  suggested = [usualSize(clusters.info.cells), 1, 1];
   setCutoffs(drafts.get(draftKey(item)) || itemInfo().cutoffs || suggested, false);
 }
 
@@ -877,7 +900,7 @@ async function setClusters(settings, isEdit) {
 }
 
 $('cluster-size').addEventListener('change', () => {
-  const size = $('cluster-size').valueAsNumber, most = clusters.info.cells;
+  const size = $('cluster-size').valueAsNumber, most = cellMap().info.cells;
   if (!Number.isInteger(size) || size < 2 || size > most) {
     fail(new Error(`The smallest cluster must be a whole number from 2 to ${number(most)}.`));
     $('cluster-size').value = chosen[0];
@@ -885,36 +908,149 @@ $('cluster-size').addEventListener('change', () => {
   }
   say();
   remember();
-  setCutoffs([size, chosen[1], chosen[2]]);
+  setCutoffs([size, ...chosen.slice(1)]);
 });
 
-const COLOR_MODES = { After: 'After', Before: 'Before', Cluster: 'Cluster', Step: 'Removed by', Sample: 'Sample', Marker: 'Marker' };
-$('color-by').append(...Object.entries(COLOR_MODES).map(([mode, textContent], i) => {
-  const button = element('button', {
-    textContent, onclick: () => { clusters.colorBy = mode; button.blur(); clusters.paint(); renderColors(); },
-  });
-  button.dataset.mode = mode;
-  button.setAttribute('aria-keyshortcuts', i + 1);
-  return button;
-}));
-
 function renderColors() {
-  for (const button of $('color-by').children) button.setAttribute('aria-pressed', button.dataset.mode === clusters.colorBy);
-  const legend = clusters.legend().map(([name, color]) => {
+  const map = cellMap(), { modes, colorBy } = map;
+  if (!map.info) return;
+  $('color-by').replaceChildren(...Object.entries(modes).map(([mode, textContent], i) => {
+    const button = element('button', {
+      textContent, onclick: () => { map.colorBy = mode; map.paint(); renderColors(); },
+    });
+    button.setAttribute('aria-pressed', mode === colorBy);
+    button.setAttribute('aria-keyshortcuts', i + 1);
+    return button;
+  }));
+  const picked = map.describeSelection();
+  const legend = map.legend().map(([name, color, share, cluster]) => {
     const dot = element('span', { className: 'swatch' });
     dot.style.background = color;
-    return element('li', {}, dot, name);
+    const parts = [dot, element('span', { textContent: name, title: name }), ...(share ? [element('small', { textContent: share })] : [])];
+    if (cluster === undefined) return element('li', {}, ...parts);
+    const button = element('button', { onclick: () => map.selectCluster(cluster) }, ...parts);
+    button.setAttribute('aria-pressed', picked?.cluster === cluster);
+    return element('li', {}, button);
   });
-  if (clusters.colorBy === 'Marker') {
-    legend.push(element('li', { textContent: clusters.info.channels.includes(clusters.marker)
-      ? `${clusters.marker}: purple is low, yellow is high` : 'Pick a marker under Display' }));
+  if (colorBy === 'Marker') {
+    legend.push(element('li', { textContent: map.info.channels.includes(map.marker)
+      ? `${map.marker}: purple is low, yellow is high` : 'Pick a marker under Display' }));
   }
+  const at = $('legend').scrollTop;
   $('legend').replaceChildren(...legend);
-  const picked = clusters.describeSelection();
+  $('legend').scrollTop = at;
   $('selection').textContent = !picked ? 'Drag around cells on the map, or click a cluster, to see only those cells in the image.'
     : `${picked.cluster === null ? 'Selection' : picked.cluster < 0 ? 'Unclustered' : `Cluster ${picked.cluster}`}: ${number(picked.size)} cells, ` +
-      `${(100 * picked.clean / picked.size).toFixed(1)}% kept before, ${number(picked.inSample)} in ${sample}. ` +
+      `${picked.details}. ${number(picked.inSample)} in ${sample}. ` +
       `${picked.names.length ? `High in ${picked.names.join(', ')}. ` : ''}Press Esc to clear.`;
+}
+
+// ---------------------------------------------------------------- clustering
+
+const embedding = new Embedding({
+  map: mapViewer, overlay: $('map-overlay'), sweep: $('sweep-chart'), heatmap: $('heatmap'), tissue: viewer,
+  onSize: size => { say(); remember(); setCutoffs([size]); },
+  onSelect: () => renderColors(),
+});
+const SWEEP_AT_ONCE = 50000;  // cells for which trying other sizes takes seconds
+let sweepRun = 0;
+
+async function openEmbedding(token) {
+  const info = stepInfo().embedding;
+  if (!info.version) { showEmbeddingSetup(info); return; }
+  if (!await loadMap(info.version, token)) return;
+  $('turn').hidden = embedding.info.dimension !== 3;
+  [$('turn-around').value, $('turn-tilt').value] = embedding.angles;
+  suggested = [usualSize(embedding.info.cells)];
+  await setSize(drafts.get(draftKey(item)) || itemInfo().cutoffs || suggested, false);
+  if (token === loading && embedding.info.cells <= SWEEP_AT_ONCE) trySizes();
+}
+
+function showEmbeddingSetup(info) {
+  $('counts').textContent = '';
+  viewer.setPoints(new Float32Array(), new Float64Array(), 0, [0, 1]);
+  showSetup(['Group the cells by their markers',
+    `First, ${info.algorithm} arranges ${number(info.picked)} cells so that cells with similar levels of ${info.markers === 1 ? 'the marker' : `the ${info.markers} markers`} are close together. Then you choose how small a cluster may be.`,
+    ...(info.picked < info.total ? [`Only these cells, picked at random from ${number(info.total)}, are part of the results from here on (fracForEmbedding in your config file).`] : []),
+    ...(info.existed ? ['The cells or settings have changed since they were last arranged, so this has to be done again.'] : []),
+    'This can take from seconds to many minutes, depending on the number of cells.'],
+  setupButton('Arrange cells', async () => {
+    try {
+      state = await post(['embedding', 'start']);
+      renderNavigation();
+      await followJob();
+      if (step === 'clustering') open(step, item, sample);
+    } catch (error) {
+      fail(error);
+      renderNavigation();
+    }
+  }, 'primary'));
+}
+
+async function setSize([size], isEdit) {
+  chosen = [size];
+  if (isEdit) drafts.set(draftKey(item), chosen);
+  if (document.activeElement !== $('cluster-size')) $('cluster-size').value = size;
+  const mine = ++clusterRequest, token = loading;
+  if (labelsFor !== size) {
+    cells = null;  // nothing to save until the clusters are on screen
+    $('counts').textContent = 'Clustering…';
+    renderNavigation();
+    try {
+      const labels = await request(url('embedding', 'labels', size)).then(r => r.arrayBuffer());
+      const [summary, result] = await Promise.all([getJSON('embedding', 'summary', size), getJSON('embedding', 'sweep', size)]);
+      if (mine !== clusterRequest || token !== loading) return;
+      labelsFor = size;
+      embedding.setLabels(labels, summary, size);
+      embedding.addTried(result);
+    } catch (error) {
+      if (mine === clusterRequest && token === loading) { $('counts').textContent = ''; fail(error); }
+      return;
+    }
+  }
+  const { clusters: found, unclustered } = embedding.tried.get(size);
+  cells = found ? { values: [], valid: 0 } : null;
+  $('counts').replaceChildren(...(found ? [`${number(found)} clusters`,
+    element('small', { textContent: `${(100 * unclustered).toFixed(1)}% of ${number(embedding.info.cells)} cells are in no cluster` }),
+  ] : ['No clusters found', element('small', { textContent: 'Try a smaller cluster size.' })]));
+  renderColors();
+  renderSweep();
+  if (isEdit) renderNavigation(); else renderActions();
+}
+
+// Sizes spread evenly over the range in which clusters are plausible. Time and
+// memory grow with cells times size, so many cells mean smaller sizes.
+function sizesToTry() {
+  const n = embedding.info.cells, high = Math.max(Math.min(n / 8, 1e8 / n), 20), low = Math.max(5, Math.min(n / 2000, high / 10));
+  const round = v => { const unit = 10 ** Math.max(Math.floor(Math.log10(v)) - 1, 0); return Math.round(v / unit) * unit; };
+  return [...new Set(Array.from({ length: 14 }, (_, i) => round(low * (high / low) ** (i / 13))))]
+    .filter(size => size >= 2 && size <= n && !embedding.tried.has(size));
+}
+
+function renderSweep(progress = '') {
+  $('sweep').hidden = !progress && !sizesToTry().length;
+  $('sweep').disabled = !!progress;
+  $('sweep').textContent = progress || 'Try a range of sizes';
+}
+
+async function trySizes() {
+  const mine = ++sweepRun, token = loading, version = mapFor, left = sizesToTry();
+  const current = () => mine === sweepRun && token === loading && version === mapFor;
+  try {
+    for (const [i, size] of left.entries()) {
+      renderSweep(`Trying sizes: ${i + 1} of ${left.length}`);
+      const result = await getJSON('embedding', 'sweep', size);
+      if (version === mapFor) embedding.addTried(result);
+      if (!current()) return;
+    }
+  } catch (error) {
+    if (current()) fail(error);
+  }
+  if (current()) renderSweep();
+}
+$('sweep').onclick = trySizes;
+for (const id of ['turn-around', 'turn-tilt']) {
+  $(id).oninput = () => embedding.turn([$('turn-around').valueAsNumber, $('turn-tilt').valueAsNumber]);
 }
 
 // ------------------------------------------------------------------ outliers
@@ -1107,8 +1243,11 @@ $('apply').onclick = async () => {
 };
 
 async function followJob() {
+  const started = Date.now();
   while (running()) {
-    if (state.job.kind === 'cluster') say(state.job.note || 'Preparing cells…');
+    const seconds = Math.round((Date.now() - started) / 1000);
+    const waited = seconds < 5 ? '' : ` ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    if (state.job.kind === 'cluster') say((state.job.note || 'Preparing cells…') + waited);
     if (state.job.kind === 'apply') say(state.job.note || 'Filtering cells and writing the checkpoint…');
     await new Promise(resolve => setTimeout(resolve, 300));
     state = await getJSON('state');
@@ -1129,6 +1268,7 @@ async function followJob() {
   if (job.status === 'error') throw new Error(`${stepInfo(job.step).label} was not applied. ${job.message}`);
   const summary = job.step === 'setContrast' ? 'Contrast applied. The next steps show images with these levels.'
     : job.skipped ? 'Gating skipped.'
+    : 'clusters' in job ? `Clustering applied: ${number(job.clusters)} clusters in ${number(job.after)} cells.`
     : 'classified' in job ? `Gating applied: ${(100 * job.classified).toFixed(1)}% of ${number(job.after)} cells have a type.`
     : 'restored' in job
     ? `Cluster check applied: ${number(job.restored)} cells restored, ${number(job.dropped)} removed, ${number(job.after)} left.`
@@ -1140,9 +1280,11 @@ async function followJob() {
       textContent: `Open ${next.label.toLowerCase()}`, onclick: () => { say(); openStep(next.name); },
     }));
   } else {
-    say(`${summary} Continue in the terminal: `, element('code', {
-      textContent: `cylinter --module ${state.nextModule} '${state.config.replaceAll("'", "'\\''")}'`,
-    }));
+    const command = `cylinter --module ${state.nextModule} '${state.config.replaceAll("'", "'\\''")}'`;
+    const copy = element('button', { textContent: 'Copy command', onclick: async () => {
+      try { await navigator.clipboard.writeText(command); copy.textContent = 'Copied'; } catch (error) { fail(error); }
+    } });
+    say(`${summary} The last steps need no choices. Run them in the terminal: `, copy, element('code', { textContent: command, title: command }));
   }
 }
 
@@ -1151,20 +1293,20 @@ async function followJob() {
 const settings = {
   'show-kept': true, 'show-removed': true, 'point-size': 4, 'point-opacity': 0.7, 'show-outlines': false,
   // where kept cells would hide the tissue that is being judged
-  'show-kept-regions': false, 'show-kept-percentiles': false, 'show-kept-clusters': true,
+  'show-kept-regions': false, 'show-kept-percentiles': false, 'show-kept-clusters': true, 'show-kept-embedding': true, 'show-removed-embedding': true,
   'show-kept-gates': true, 'show-removed-gates': false, 'show-kept-types': true, 'show-removed-types': true,
 };
 try { Object.assign(settings, JSON.parse(localStorage.cylinter || '{}')); } catch { /* use defaults */ }
 const settingName = id => (state && gatingOn() && (id === 'show-kept' || id === 'show-removed')
-  ? `${id}-${onTypes() ? 'types' : 'gates'}` : id === 'show-kept' && state && (onRegions() || byPercentile() || onClusters())
-  ? `show-kept-${stepInfo().kind}` : id);
+  ? `${id}-${onTypes() ? 'types' : 'gates'}` : id === 'show-kept' && state && (onRegions() || byPercentile() || onMap())
+  ? `show-kept-${stepInfo().kind}` : id === 'show-removed' && state && onEmbedding() ? 'show-removed-embedding' : id);
 
 function applySettings() {
   $('show-kept').checked = settings[settingName('show-kept')];
   $('show-removed').checked = settings[settingName('show-removed')];
   const gating = state && gatingOn();
-  $('kept-label').textContent = !gating ? 'Kept cells' : onTypes() ? 'Cells with a type' : 'Positive cells';
-  $('removed-label').textContent = !gating ? 'Removed cells' : onTypes() ? 'Other cells' : 'Negative cells';
+  $('kept-label').textContent = !gating ? (state && onEmbedding() ? 'Cells in a cluster' : 'Kept cells') : onTypes() ? 'Cells with a type' : 'Positive cells';
+  $('removed-label').textContent = !gating ? (state && onEmbedding() ? 'Cells in no cluster' : 'Removed cells') : onTypes() ? 'Other cells' : 'Negative cells';
   Object.assign(viewer.style, {
     kept: $('show-kept').checked, removed: $('show-removed').checked,
     pointSize: settings['point-size'], pointOpacity: settings['point-opacity'],
@@ -1172,9 +1314,9 @@ function applySettings() {
   const outlines = viewer.layers.find(l => l.name === 'outlines');
   if (outlines) { outlines.visible = settings['show-outlines']; loadLayer(outlines); }
   if (state) paintTypes();
-  if (state && onClusters()) {
-    clusters.shown = { kept: viewer.style.kept, removed: viewer.style.removed };
-    if (!$('map').hidden) clusters.paintTissue();
+  if (state && onMap()) {
+    cellMap().shown = { kept: viewer.style.kept, removed: viewer.style.removed };
+    if (!$('map').hidden) cellMap().paintTissue();
   }
   viewer.draw();
 }
@@ -1270,8 +1412,8 @@ function showImageControls(newImage) {
   select.value = marker;
   const extraLevels = levels(extra);
   select.onchange = () => {
-    marker = clusters.marker = select.value;
-    if (onClusters() && !$('map').hidden) { if (clusters.colorBy === 'Marker') clusters.paint(); renderColors(); }
+    marker = clusters.marker = embedding.marker = select.value;
+    if (onMap() && !$('map').hidden) { if (cellMap().colorBy === 'Marker') cellMap().paint(); renderColors(); }
     if (extra.name !== `channel:${marker}`) {
       Object.assign(extra, { name: `channel:${marker}`, info: null, contrast: null, pending: false });
     }
@@ -1291,7 +1433,7 @@ function showImageControls(newImage) {
   base.forEach(loadLayer);
   if (selection) showSelection().catch(fail);  // it loaded first; add its masks back
 }
-$('fit').onclick = () => { viewer.fit(); if (onClusters()) clusters.map.fit(); };
+$('fit').onclick = () => { viewer.fit(); if (onMap()) mapViewer.fit(); };
 $('zoom-in').onclick = () => viewer.zoomBy(1.5);
 $('zoom-out').onclick = () => viewer.zoomBy(1 / 1.5);
 

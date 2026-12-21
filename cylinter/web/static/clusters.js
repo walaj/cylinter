@@ -1,82 +1,36 @@
 // The cluster check: a map of cells arranged by marker expression, linked to
 // the tissue image, and a chart of the clusters with the two cutoffs.
 
-import { Viewer, VIRIDIS } from './viewer.js';
+import { CellMap, NONE, css, paletteColor, percent } from './cellmap.js';
 
 const STATUS = [
   ['Kept', [150, 172, 196]], ['Removed', [235, 70, 95]],
   ['Restored', [84, 214, 160]], ['Newly removed', [255, 176, 66]],
 ];
 const [KEPT, REMOVED, RESTORED, DROPPED] = [0, 1, 2, 3];
-const NONE = [105, 112, 120];  // unclustered, or not removed by any step
-const PALETTE = [
-  [86, 180, 233], [230, 159, 0], [0, 178, 128], [240, 228, 66], [204, 121, 167], [213, 94, 0],
-  [120, 140, 255], [170, 220, 110], [255, 150, 170], [80, 200, 200], [190, 140, 90], [200, 170, 255],
-];
 const CLEAN_LINE = '#6db3ff', NOISY_LINE = '#ff8a7a';
 const MARGIN = { left: 62, right: 30, top: 38, bottom: 30 };
-const SIDE = 1000;  // the map's own coordinates
 
-const css = color => `rgb(${color.join()})`;
-const percent = v => `${+(100 * v).toFixed(1)}%`;
-const paletteColor = i => PALETTE[i % PALETTE.length];
+export class Clusters extends CellMap {
+  modes = { After: 'After', Before: 'Before', Cluster: 'Cluster', Step: 'Removed by', Sample: 'Sample', Marker: 'Marker' };
+  colorBy = 'After';
 
-export class Clusters {
   // onCutoffs([clean, noisy]): a line moved. onStart: it is about to.
-  constructor({ map, overlay, chart, tissue, onStart, onCutoffs, onSelect }) {
-    Object.assign(this, { overlay, chart, tissue, onCutoffs, onSelect });
-    this.map = new Viewer(map, { onView: () => this.drawLasso(), onTileError: () => {} });
-    this.map.tool = this.lassoTool();
-    this.cells = null;     // of the first chunk
-    this.clusters = null;  // [{ id, size, clean, kept, names }], most kept first
-    this.colorBy = 'After';
-    this.marker = '';
-    this.shown = { kept: true, removed: true };
-    this.clear();
+  constructor({ chart, onStart, onCutoffs, ...rest }) {
+    super(rest);
+    Object.assign(this, { chart, onCutoffs });
     new ResizeObserver(() => this.drawChart()).observe(chart);
     this.listen(onStart);
   }
 
-  clear() {
-    this.selected = null;   // 1 for each selected cell
-    this.cluster = null;    // id, if the selection is one cluster
-    this.path = null;
-  }
-
   load(info, buffer, fields) {
-    const n = info.cells, map = new Float32Array(buffer, 0, n * 2);
-    const range = k => {
-      let low = Infinity, high = -Infinity;
-      for (let i = k; i < n * 2; i += 2) { low = Math.min(low, map[i]); high = Math.max(high, map[i]); }
-      return [low, high];
-    };
-    const [x0, x1] = range(0), [y0, y1] = range(1), scale = SIDE / (Math.max(x1 - x0, y1 - y0) || 1);
-    const xy = new Float32Array(n * 2);
-    for (let i = 0; i < n; i++) {
-      xy[2 * i] = (map[2 * i] - x0) * scale;
-      xy[2 * i + 1] = (y1 - map[2 * i + 1]) * scale;  // up is up, as in plots
-    }
-    this.info = info;
-    this.colors = this.cutoffs = this.here = null;
-    this.cells = {
-      n, xy, tissue: new Float32Array(buffer, n * 8, n * 2),
-      sample: new Uint16Array(buffer, n * 16, n), filter: new Uint8Array(buffer, n * 18, n),
-      result: new Uint8Array(n), labels: null, markers: null,
-    };
-    this.clusters = null;
-    this.clear();
-    Object.assign(this.map.style, {
-      kept: true, removed: true, pointOpacity: 0.85, pointSize: Math.min(Math.max(260 / Math.sqrt(n), 1.6), 5),
-    });
-    this.map.setImage('', { size: [(y1 - y0) * scale + 1, (x1 - x0) * scale + 1] });
-    this.map.setPoints(xy, new Uint8Array(n), n, [0, 1]);
+    const n = info.cells;
+    this.cutoffs = null;
     this.fields = fields;
-  }
-
-  setMarkers(buffer) {
-    this.cells.markers = new Uint8Array(buffer);
-    if (this.colorBy === 'Marker') this.paint();
-    if (this.selected) this.onSelect();
+    this.place(info, {
+      n, xy: new Float32Array(buffer, 0, n * 2), tissue: new Float32Array(buffer, n * 8, n * 2),
+      sample: new Uint16Array(buffer, n * 16, n), filter: new Uint8Array(buffer, n * 18, n), result: new Uint8Array(n),
+    });
   }
 
   setLabels(buffer, names) {
@@ -114,21 +68,13 @@ export class Clusters {
   // --------------------------------------------------------------- colors
 
   colorOf() {  // a function from cell number to color
-    const { labels, filter, sample, result, markers } = this.cells;
+    const { labels, filter, sample, result } = this.cells;
     switch (this.colorBy) {
       case 'Before': return i => STATUS[filter[i] ? REMOVED : KEPT][1];
       case 'Cluster': return i => (labels[i] < 0 ? NONE : paletteColor(labels[i]));
       case 'Step': return i => (filter[i] ? paletteColor(filter[i] - 1) : NONE);
       case 'Sample': return i => paletteColor(sample[i]);
-      case 'Marker': {
-        const at = this.info.channels.indexOf(this.marker);
-        if (at < 0 || !markers) return () => NONE;
-        const ramp = Array.from({ length: 256 }, (_, v) => {
-          const t = v / 255 * 9, i = Math.min(Math.floor(t), 8);
-          return VIRIDIS[i].map((a, k) => a + (VIRIDIS[i + 1][k] - a) * (t - i));
-        });
-        return i => ramp[markers[at * this.cells.n + i]];
-      }
+      case 'Marker': return this.markerColor();
       default: return i => STATUS[result[i]][1];
     }
   }
@@ -146,140 +92,15 @@ export class Clusters {
     }
   }
 
-  paint() {
-    if (!this.cells?.labels) return;
-    const { n } = this.cells, color = this.colorOf(), colors = this.colors = new Uint8Array(n * 4);
-    for (let i = 0; i < n; i++) colors.set(color(i), i * 4);
-    this.map.setColors(colors);
-    this.map.setPicked(this.selected);
-    this.paintTissue();
+  isShown(i) {
+    const kept = this.cells.result[i] === KEPT || this.cells.result[i] === RESTORED;
+    return kept ? this.shown.kept : this.shown.removed;
   }
 
-  showSample(name) {
-    this.at = this.info.samples.indexOf(name);
-    const { sample, tissue, n } = this.cells;
-    this.here = [];
-    for (let i = 0; i < n; i++) if (sample[i] === this.at) this.here.push(i);
-    const xy = new Float32Array(this.here.length * 2);
-    this.here.forEach((i, k) => { xy[2 * k] = tissue[2 * i]; xy[2 * k + 1] = tissue[2 * i + 1]; });
-    this.tissue.setPoints(xy, new Uint8Array(this.here.length), this.here.length, [0, 1]);
-    this.paintTissue();
-  }
-
-  // in the image, only selected cells are shown (all, if none are selected)
-  paintTissue() {
-    if (!this.here || !this.colors) return;
-    const { result } = this.cells, colors = new Uint8Array(this.here.length * 4), show = new Uint8Array(this.here.length);
-    this.here.forEach((i, k) => {
-      colors.set(this.colors.subarray(i * 4, i * 4 + 3), k * 4);
-      const kept = result[i] === KEPT || result[i] === RESTORED;
-      show[k] = (!this.selected || this.selected[i]) && (kept ? this.shown.kept : this.shown.removed);
-    });
-    this.tissue.setColors(colors);
-    this.tissue.setPicked(show, true);
-  }
-
-  // ------------------------------------------------------------- selection
-
-  select(flags, cluster = null) {
-    this.selected = flags;
-    this.cluster = cluster;
-    this.map.setPicked(flags);
-    this.paintTissue();
-    this.drawChart();
-    this.onSelect();
-  }
-
-  selectCluster(id) {
-    if (id === null || id === this.cluster) { this.path = null; this.select(null); this.drawLasso(); return; }
-    this.path = null;
-    this.drawLasso();
-    this.select(Uint8Array.from(this.cells.labels, l => (l === id ? 1 : 0)), id);
-  }
-
-  // number of cells, how many were kept, and the markers that stand out
-  describeSelection() {
-    const { selected, cells: { filter, markers, n } } = this;
-    if (!selected) return null;
-    let size = 0, clean = 0;
-    for (let i = 0; i < n; i++) if (selected[i]) { size++; if (!filter[i]) clean++; }
-    let names = this.cluster !== null ? this.byId.get(this.cluster).names : [];
-    if (this.cluster === null && markers && size) {
-      names = this.info.channels.map((name, m) => {
-        let all = 0, squares = 0, inside = 0;
-        for (let i = 0, k = m * n; i < n; i++, k++) {
-          all += markers[k]; squares += markers[k] ** 2;
-          if (selected[i]) inside += markers[k];
-        }
-        const mean = all / n, sd = Math.sqrt(Math.max(squares / n - mean ** 2, 0));
-        return [name, sd ? (inside / size - mean) / sd : 0];
-      }).filter(([, z]) => z > 0).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([name]) => name);
-    }
-    const inSample = this.here ? this.here.reduce((sum, i) => sum + selected[i], 0) : 0;
-    return { cluster: this.cluster, size, clean, names, inSample };
-  }
-
-  lassoTool() {
-    const toMap = at => this.map.toImage(at);
-    return {
-      down: at => {
-        if (!this.cells?.labels) return false;
-        this.path = [toMap(at)];
-        return true;
-      },
-      drag: at => { this.path?.push(toMap(at)); this.drawLasso(); },
-      up: at => {
-        const path = this.path || [], screen = path.map(p => this.map.toScreen(p));
-        const span = k => Math.max(...screen.map(p => p[k])) - Math.min(...screen.map(p => p[k]));
-        if (path.length < 3 || (span(0) < 5 && span(1) < 5)) this.pick(at);
-        else this.selectInside(path);
-      },
-      cancel: () => { this.path = null; this.drawLasso(); },
-      hover: () => {}, click: () => {}, doubleClick: () => {},
-    };
-  }
-
-  pick(at) {  // the cluster of the cell that was clicked
-    const [y, x] = this.map.toImage(at), { xy, n, labels } = this.cells;
-    let best = -1, least = (10 / this.map.view.zoom) ** 2;
-    for (let i = 0; i < n; i++) {
-      const d = (xy[2 * i] - x) ** 2 + (xy[2 * i + 1] - y) ** 2;
-      if (d < least) { least = d; best = i; }
-    }
-    this.selectCluster(best < 0 ? null : labels[best]);
-  }
-
-  selectInside(path) {
-    const { xy, n } = this.cells, flags = new Uint8Array(n);
-    const rows = path.map(p => p[0]), cols = path.map(p => p[1]);
-    const [top, bottom, left, right] = [Math.min(...rows), Math.max(...rows), Math.min(...cols), Math.max(...cols)];
-    let any = false;
-    for (let i = 0; i < n; i++) {
-      const x = xy[2 * i], y = xy[2 * i + 1];
-      if (x < left || x > right || y < top || y > bottom) continue;
-      for (let a = 0, b = path.length - 1; a < path.length; b = a++) {
-        const [ya, xa] = path[a], [yb, xb] = path[b];
-        if ((ya > y) !== (yb > y) && x < (xb - xa) * (y - ya) / (yb - ya) + xa) flags[i] ^= 1;
-      }
-      any ||= !!flags[i];
-    }
-    if (!any) this.path = null;
-    this.select(any ? flags : null);
-    this.drawLasso();
-  }
-
-  drawLasso() {
-    const { overlay, path } = this, ratio = devicePixelRatio || 1;
-    const [width, height] = [overlay.clientWidth, overlay.clientHeight];
-    overlay.width = width * ratio; overlay.height = height * ratio;
-    if (!path || path.length < 2) return;
-    const c = overlay.getContext('2d');
-    c.scale(ratio, ratio);
-    c.beginPath();
-    for (const p of path) c.lineTo(...this.map.toScreen(p));
-    c.closePath();
-    c.fillStyle = 'rgba(255, 255, 255, 0.07)'; c.fill();
-    c.strokeStyle = '#fff'; c.setLineDash([5, 4]); c.stroke();
+  detailsOf(selected, size) {
+    let clean = 0;
+    for (let i = 0; i < selected.length; i++) if (selected[i] && !this.cells.filter[i]) clean++;
+    return `${(100 * clean / size).toFixed(1)}% kept before`;
   }
 
   // ----------------------------------------------------------------- chart

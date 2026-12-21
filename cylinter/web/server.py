@@ -33,6 +33,8 @@ STATIC_FILES = {
     'viewer.js': ('viewer.js', 'text/javascript; charset=utf-8'),
     'regions.js': ('regions.js', 'text/javascript; charset=utf-8'),
     'celltypes.js': ('celltypes.js', 'text/javascript; charset=utf-8'),
+    'cellmap.js': ('cellmap.js', 'text/javascript; charset=utf-8'),
+    'embedding.js': ('embedding.js', 'text/javascript; charset=utf-8'),
     'clusters.js': ('clusters.js', 'text/javascript; charset=utf-8'),
     'histogram.js': ('histogram.js', 'text/javascript; charset=utf-8'),
 }
@@ -106,6 +108,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(session.facets(parts[2]))
         if parts[:2] == ['api', 'clusters'] and len(parts) in (3, 4):
             return self._get_clusters(session.clusters, *parts[2:])
+        if parts[:2] == ['api', 'embedding'] and len(parts) in (3, 4):
+            return self._get_clusters(session.embedding, *parts[2:])
         if parts[:2] == ['api', 'contrast'] and len(parts) == 5:
             what, channel, sample = parts[2:]
             if what in ('pixels', 'thumbnail'):
@@ -134,10 +138,11 @@ class Handler(BaseHTTPRequestHandler):
         self._json({'error': 'Not found.'}, 404)
 
     def _get_clusters(self, clusters, what, *size):
-        if what in ('labels', 'names') and size:
-            if what == 'labels':
-                return self._send(clusters.labels(*size))
-            return self._json(clusters.names(*size))
+        if what == 'labels' and size:
+            return self._send(clusters.labels(*size))
+        if what in ('names', 'sweep', 'summary') and size and hasattr(
+                clusters, what):
+            return self._json(getattr(clusters, what)(*size))
         if what == 'info' and not size:
             return self._json(clusters.info())
         if what in ('cells', 'markers') and not size:
@@ -162,7 +167,11 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 3 and parts[:2] == ['api', 'regions']:
             self.session.edit_regions(parts[2], body)
         elif parts == ['api', 'clusters', 'start']:
-            self.session.start_clustering()
+            self.session.start_grouping('metaQC')
+        elif parts == ['api', 'embedding', 'start']:
+            self.session.start_grouping('clustering')
+        elif parts == ['api', 'embedding', 'settings']:
+            self.session.embedding.save(body.get('size'))
         elif parts == ['api', 'clusters', 'switch']:
             self.session.clusters.switch(body.get('on'))
         elif parts == ['api', 'clusters', 'settings']:
@@ -222,7 +231,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='cylinter-web',
         description='Run the first CyLinter steps, from region selection to '
-                    'gating, in a browser.'
+                    'clustering, in a browser.'
     )
     parser.add_argument('config', type=pathlib.Path,
                         help='Path to the configuration YAML file')

@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (95 tests; new helpers are checked against reference implementations of
+  (100 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -84,11 +84,11 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   frequencyStats, curateThumbnails.
 - User choices persist in `outDir/cylinter_report.yml`.
 - `cylinter/web/` — browser interface for selectROIs, intensityFilter,
-  areaFilter, cycleCorrelation, pruneOutliers, metaQC, setContrast and gating
-  (branch `web-ui`). Run
+  areaFilter, cycleCorrelation, pruneOutliers, metaQC, setContrast, gating and
+  clustering (branch `web-ui`). Run
   `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
   nothing has been run yet. Continue with
-  `cylinter --module clustering config.yml`.
+  `cylinter --module clustermap config.yml` (the rest needs no choices).
   - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
     selections. `server.py`: stdlib HTTP, localhost only. `static/`: plain
     JS and WebGL2, no build step.
@@ -119,6 +119,15 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
     own change. Preview and result share `expand_classes`, `class_members`
     and `apply_gates` with the module. As upstream, the module ignores
     `channelExclusionsGating`, so every marker needs a gate.
+  - clustering (`embedding.py`, `static/embedding.js`; `static/cellmap.js` is
+    the map it shares with metaQC): preview uses `sample_cells`,
+    `embed_cells`, `cluster_cells` and `plot_silhouette` from the module, and
+    applying runs the module itself. `embedding.npy` is made again when the
+    cells or settings change (`embedding_data` in `web_state.json`), but not
+    when only the cell types do; the napari module always reuses it. HDBSCAN
+    needs about 50 bytes x cells x smallest cluster size, so `_check_size`
+    refuses sizes that do not fit in memory. Silhouettes on screen are
+    estimated from 5,000 cells. A 3D map is saved as a picture, not a film.
   - `state()` runs often: use `sample_names()` there, not `_step_cells()`.
   - Hotkeys: put the letter in `aria-keyshortcuts` on a button or checkbox;
     `app.js` clicks it and the CSS shows the letter on buttons.
@@ -171,6 +180,8 @@ Helpers added by this fork (prefer them over re-implementing):
   the example dataset to use). Output identical to the pipeline; not yet
   used by a human.
 - MCMICRO-layout inputs were not exercised (code kept as upstream).
+- `clustering` was compared with the code before the web split (identical, 2D
+  and 3D, UMAP and t-SNE, and through the napari buttons).
 - `gating` with gates and classes was compared with the code before the web
   split (identical), but not yet on biologically chosen gates.
   `curateThumbnails` output was only checked to run.
