@@ -1082,3 +1082,167 @@ def test_clustering_in_three_dimensions(embed_session):
     assert session._read_report()['clustering'] == {'MCS_3d': 30}
     out = pd.read_parquet(session.checkpoint('clustering'))
     assert {'emb3', 'cluster_3d'} <= set(out.columns)
+
+
+# --------------------------------------------------------------------------
+# results
+
+@pytest.fixture
+def results_session(embed_session):
+    """Clustered cells in two groups of samples, with images and masks."""
+    session, config = embed_session, embed_session.config
+    rng = np.random.default_rng(1)
+    for sample in ('s1', 's2'):
+        tifffile.imwrite(
+            config.inDir / 'tif' / f'{sample}.tif',
+            rng.integers(0, 4000, (3, SIDE, SIDE), dtype='uint16'),
+            photometric='minisblack', tile=(256, 256))
+        mask = np.zeros((SIDE, SIDE), dtype='uint32')
+        mask[0, :600] = np.arange(600)  # cut_cells wants every CellID
+        tifffile.imwrite(config.inDir / 'mask' / f'{sample}.tif', mask)
+    config.sampleStatuses = dict(zip(
+        config.sampleStatuses, ('X-TRUE, Y-A', 'X-FALSE, Y-A')))
+    config.controlGroups, config.numThumbnails = ['X-FALSE'], 4
+    data = pd.read_parquet(session.checkpoint('gating'))
+    del data['class']  # cutting out cells is slow; one test adds it back
+    data['emb1'] = data['emb2'] = 0.0
+    data['cluster_2d'] = np.where(data['CD3'] > 1.9, 1, 0)
+    data.loc[data.index[:50], 'cluster_2d'] = -1
+    data.to_parquet(session.checkpoint('clustering'))
+    return Session(config, session.config_path)
+
+
+def results_status(session):
+    return session._output_status('curateThumbnails', session._choices(
+        'curateThumbnails', ['curateThumbnails']))
+
+
+def unpack(raw):
+    length = int(np.frombuffer(raw, '<u4', 1)[0])
+    about = json.loads(raw[4:4 + length])
+    return about, np.frombuffer(raw, 'u1', offset=4 + length)
+
+
+def test_results_match_modules(results_session):
+    session, results = results_session, results_session.results
+    assert session.state()['steps'][-1]['name'] == 'curateThumbnails'
+    data = pd.read_parquet(session.checkpoint('clustering'))
+    data['class'] = pd.read_parquet(session.checkpoint('gating'))['class']
+    data.to_parquet(session.checkpoint('clustering'))
+    assert results_status(session) == 'open'
+    session.apply('curateThumbnails')
+    assert results_status(session) == 'done'
+    for module in ('clustermap', 'frequencyStats', 'curateThumbnails'):
+        out = pd.read_parquet(session.checkpoint(module))
+        pd.testing.assert_frame_equal(out[data.columns], data)
+
+    info = results.info()
+    json.dumps(info, allow_nan=False)
+    clusters, types = info['kinds']
+    assert [p['id'] for p in clusters['populations']] == ['0', '1']
+    for kind in (clusters, types):
+        # one declaration has two groups, the other only one
+        (comparison,), (reason,) = kind['comparisons'], kind['reasons']
+        assert 'Y-A' in reason and comparison['test'] == 'X-TRUE'
+        for population in kind['populations']:
+            of = data[data[kind['key']].astype(str) == population['id']]
+            counts = of['Sample'].value_counts()
+            assert population['counts'] == counts.to_dict()
+            # what the browser draws is what the module compared
+            share = {s: counts.get(s, 0) / kind['totals'][s]
+                     for s in ('s1', 's2')}
+            saved = comparison['stats'][population['id']]
+            assert saved['dif'] == pytest.approx(share['s1'] - share['s2'])
+            assert kind['means'][population['id']] == pytest.approx(
+                of[info['channels']].mean().tolist(), abs=1e-4)
+
+    raw = results.cells('s2')
+    mine = data[data['Sample'] == 's2']
+    n = len(mine)
+    assert len(raw) == n * 16
+    codes = np.frombuffer(raw, '<i4', n, offset=8 * n)
+    assert np.array_equal(codes, mine['cluster_2d'])
+
+
+def test_thumbnails_show_the_cells_they_name(results_session):
+    session, results = results_session, results_session.results
+    outlines = np.zeros((SIDE, SIDE), dtype='uint16')
+    outlines[::50] = 9
+    tifffile.imwrite(session.config.inDir / 'seg' / 's1.tif', outlines)
+    session = Session(session.config, session.config_path)
+    results = session.results
+    report = session._read_report()
+    report['setContrast'] = {'DNA1': [100, 3000], 'CD3': [0, 2000]}
+    session._replace_file(session.report_path, yaml.safe_dump(report))
+    session.apply('curateThumbnails')
+    for sample, outlined in (('s1', True), ('s2', False)):
+        about, images = unpack(results.thumbnails('cluster_2d', '1', sample))
+        assert about['markers'][0] == 'DNA1' and len(about['cells']) == 4
+        assert about['outlines'] == outlined
+        side = session.config.windowSize
+        images = images.reshape(len(about['markers']) + outlined, 4, side, side)
+        image = tifffile.imread(session.config.inDir / 'tif' / f'{sample}.tif')
+        channels = {'DNA1': (0, 100, 3000), 'CD3': (1, 0, 2000)}
+        inside = 0
+        for k, (x, y) in enumerate(about['cells']):
+            top, left = int(y) - side // 2, int(x) - side // 2
+            if min(top, left) < 0 or max(top, left) + side > SIDE:
+                continue
+            inside += 1
+            for i, marker in enumerate(about['markers']):
+                if marker in channels:
+                    channel, low, high = channels[marker]
+                    part = image[channel, top:top + side, left:left + side]
+                    expected = np.clip((part - float(low)) / (high - low), 0, 1)
+                    assert np.abs(images[i, k] - expected * 255).max() <= 0.51
+        assert inside
+    for bad in (('cluster_2d', '9', 's1'), ('class', '../x', 's1'),
+                ('cluster_2d', '1', 's3'), ('Sample', '1', 's1')):
+        with pytest.raises(UserError):
+            results.thumbnails(*bad)
+
+
+def test_results_of_other_clusters_are_replaced(results_session):
+    session, results = results_session, results_session.results
+    session.apply('curateThumbnails')
+    folder = session.config.outDir / 'clustering/2d/thumbnails/cluster_2d'
+    made = (folder / '1.pdf').stat().st_mtime_ns
+    (folder / 'notes.txt').write_text('mine')
+    # with nothing new, no gallery is made again
+    session.apply('curateThumbnails')
+    assert (folder / '1.pdf').stat().st_mtime_ns == made
+    # a run that was interrupted continues with what is missing
+    (folder / 'completed.txt').write_text('[np.int64(1)]')  # as once written
+    (folder / '0.pdf').unlink()
+    session.apply('curateThumbnails')
+    assert (folder / '0.pdf').exists()
+    assert (folder / '1.pdf').stat().st_mtime_ns == made
+
+    data = pd.read_parquet(session.checkpoint('clustering'))
+    data['cluster_2d'] = 0
+    data.to_parquet(session.checkpoint('clustering'))
+    assert results_status(session) == 'changed'
+    session.apply('curateThumbnails')
+    assert (folder / '0.pdf').exists() and not (folder / '1.pdf').exists()
+    assert (folder / 'notes.txt').exists()
+    session.config.numThumbnails = 2
+    assert results_status(session) == 'changed'
+
+
+def test_results_without_masks_groups_or_types(results_session):
+    session, config = results_session, results_session.config
+    (config.inDir / 'mask' / 's2.tif').unlink()
+    config.controlGroups = ['nope']
+    data = pd.read_parquet(session.checkpoint('clustering'))
+    data['class'] = 'unclassified'
+    data.to_parquet(session.checkpoint('clustering'))
+    session = Session(config, session.config_path)
+    session.apply('curateThumbnails')
+    clusters, types = session.results.info()['kinds']
+    assert not types['populations'] and not clusters['comparisons']
+    assert any('controlGroups' in reason for reason in clusters['reasons'])
+    assert unpack(session.results.thumbnails('cluster_2d', '0', 's1'))[0]['cells']
+    about, _ = unpack(session.results.thumbnails('cluster_2d', '0', 's2'))
+    assert 'mask' in about['problem']
+    config.controlGroups = ['X-FALSE']  # nothing to compare, but no crash
+    Session(config, session.config_path).apply('curateThumbnails')

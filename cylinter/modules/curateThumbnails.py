@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import sys
 import ast
@@ -47,6 +48,40 @@ def _find_cut_cells():
 
 
 CUT_CELLS = _find_cut_cells()
+
+
+def apply_contrast(channel, dtype, marker, qc_report):
+    """Scale a thumbnail (0-1) with its contrast settings in the QC report."""
+
+    # apply image contrast settings
+    if dtype == 'uint16':
+        divisor = 65535
+    elif dtype == 'uint8':
+        divisor = 255
+
+    # apply contrast settings if in QC report
+    try:
+        lower, upper = qc_report['setContrast'][marker]
+        channel = channel - lower / divisor
+        channel /= (upper / divisor) - (lower / divisor)
+    except:
+        pass
+
+    return np.clip(channel, 0, 1)
+
+
+def scale_outlines(seg):
+    """Normalize segmentation outlines 0-1; a thumbnail may have none."""
+
+    return (seg - np.min(seg)) / (np.ptp(seg) or 1)
+
+
+def read_completed(path):
+    """List of populations whose image galleries have already been made."""
+
+    with open(path, 'r') as f:
+        # versions of CyLinter run with NumPy 2 wrote e.g. "np.int64(3)"
+        return ast.literal_eval(re.sub(r'np\.int\d+\((-?\d+)\)', r'\1', f.read()))
 
 
 def curateThumbnails(data, self, args):
@@ -124,10 +159,8 @@ def curateThumbnails(data, self, args):
             # read the indices of clusters that have already been run
             if os.path.exists(os.path.join(thumbnails_dir, 'completed.txt')):
 
-                with open(
-                  os.path.join(thumbnails_dir, 'completed.txt'), 'r') as f:
-                    completed = f.readlines()
-                    completed = ast.literal_eval(completed[0])
+                completed = read_completed(
+                    os.path.join(thumbnails_dir, 'completed.txt'))
 
                 if type == f'cluster_{self.dimensionEmbedding}d':
 
@@ -294,6 +327,12 @@ def curateThumbnails(data, self, args):
                         f'_win{self.windowSize}.zarr'
                     )
 
+                    # note what the thumbnails show, for the browser interface
+                    zarr.open(z_path_img, mode='r+').attrs.update({
+                        'markers': markers_to_show,
+                        'CellID': cellcutter_input['CellID'].tolist(),
+                    })
+
                     z_img = zarr.open(z_path_img, mode='r')
 
                     if show_outlines:
@@ -384,25 +423,8 @@ def curateThumbnails(data, self, args):
                             slice = img_as_float(z_img[ch, cell, :, :])
 
                             # apply image contrast settings
-                            if z_img.dtype == 'uint16':
-                                divisor = 65535
-                            elif z_img.dtype == 'uint8':
-                                divisor = 255
-                            
-                            # apply contrast settings if in QC report
-                            try:  
-                                slice -= (qc_report['setContrast'][marker][0] /
-                                          divisor)
-                                slice /= (
-                                    (qc_report[
-                                        'setContrast'][marker][1] / divisor) -
-                                    (qc_report[
-                                        'setContrast'][marker][0] / divisor)
-                                )
-                            except:
-                                pass
-                            
-                            slice = np.clip(slice, 0, 1)
+                            slice = apply_contrast(
+                                slice, z_img.dtype, marker, qc_report)
 
                             # convert channel slice to RGB, colorize,
                             # and add to blank image
@@ -416,7 +438,7 @@ def curateThumbnails(data, self, args):
                             seg = img_as_float(z_seg[0, cell, :, :])
 
                             # ensure segmentation outlines are normalized 0-1
-                            seg = (seg - np.min(seg)) / np.ptp(seg)
+                            seg = scale_outlines(seg)
 
                             # convert segmentation thumbnail to RGB
                             # and add to blank image
@@ -489,7 +511,7 @@ def curateThumbnails(data, self, args):
                     plt.close('all')
 
                 # update completed clusters list
-                completed.append(pop)
+                completed.append(getattr(pop, 'item', lambda: pop)())
 
                 # overwrite completed_clusters.txt file
                 with open(

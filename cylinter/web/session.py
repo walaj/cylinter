@@ -25,6 +25,7 @@ from natsort import natsorted
 from ..modules.aggregateData import aggregateData
 from ..modules.areaFilter import apply_area_cutoffs, areaFilter
 from ..modules.clustering import clustering
+from ..modules.curateThumbnails import curateThumbnails
 from ..modules.cycleCorrelation import (
     apply_cycle_cutoffs, compute_cycle_ratio, cycleCorrelation,
     find_dna_cycles, melt_last_ratio
@@ -56,11 +57,11 @@ from .contrast import Contrast
 from .embedding import Embedding
 from .gates import Gates
 from .regions import ArtifactFiles, Draft, Selection, UserError
+from .results import Results
 
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 512
-NEXT_MODULE = 'clustermap'  # where the regular pipeline takes over
 AUTOMATED = 'Automated ROI Selections (neg.)'
 
 
@@ -70,7 +71,7 @@ class Step:
     label: str
     input_module: str
     kind: str = 'cutoffs'  # or 'regions', 'percentiles', 'clusters',
-                           # 'contrast', 'gates' or 'embedding'
+                           # 'contrast', 'gates', 'embedding' or 'results'
     axis_label: str = ''
     bins_setting: str = ''
 
@@ -93,6 +94,8 @@ STEPS = OrderedDict((step.name, step) for step in (
     Step(setContrast, 'Contrast', 'PCA', kind='contrast'),
     Step(gating, 'Gating', 'setContrast', kind='gates'),
     Step(clustering, 'Clustering', 'gating', kind='embedding'),
+    # also runs clustermap and frequencyStats, which come before it
+    Step(curateThumbnails, 'Results', 'clustering', kind='results'),
 ))
 
 # modules without choices: {module: the one before it}
@@ -152,6 +155,7 @@ class Session:
         self.contrast = Contrast(self)
         self.gates = Gates(self)
         self.embedding = Embedding(self)
+        self.results = Results(self)
 
     def import_cells(self):
         """Run aggregateData (not interactive) if nothing has been run yet."""
@@ -538,6 +542,8 @@ class Session:
             return self.gates.choices(report)
         if STEPS[step_name].kind == 'embedding':
             return {step_name: self.embedding.choices(report)}
+        if STEPS[step_name].kind == 'results':  # none, but the config counts
+            return {step_name: self.results.settings()}
         saved = report.get(step_name) or {}
         choices = {}
         for sample in samples:
@@ -553,7 +559,7 @@ class Session:
             return [str(s) for s in self.config.samplesForROISelection]
         if STEPS[step_name].kind == 'percentiles':
             return list(self.abx_channels)
-        if STEPS[step_name].kind in ('clusters', 'embedding'):
+        if STEPS[step_name].kind in ('clusters', 'embedding', 'results'):
             return [step_name]  # one set of choices for all samples
         if STEPS[step_name].kind == 'contrast':
             return list(self.contrast.channels)
@@ -569,6 +575,8 @@ class Session:
             return self.gates.is_saved(choices)
         if STEPS[step_name].kind == 'embedding':
             return {step_name: self.embedding.is_saved(choices[step_name])}
+        if STEPS[step_name].kind == 'results':
+            return {step_name: True}
         if STEPS[step_name].kind != 'regions':
             return {s: choices[s] is not None for s in samples}
         # "no regions needed" leaves no trace in the QC report, so reviewed
@@ -718,7 +726,8 @@ class Session:
                 # what is reviewed one by one: samples, or markers
                 info['items'] = [{
                     'name': s, 'saved': reviewed[s], 'recheck': s in recheck,
-                    'cutoffs': None if step.kind == 'regions' else choices[s],
+                    'cutoffs': (None if step.kind in ('regions', 'results')
+                                else choices[s]),
                     'edited': (step.kind == 'regions' and s in self.drafts
                                and self.drafts[s].edited),
                 } for s in samples]
@@ -739,7 +748,7 @@ class Session:
                     blocked = f'Apply {step.label.lower()} first.'
             return {
                 'steps': steps, 'job': self.job, 'config': self.config_path,
-                'nextModule': NEXT_MODULE, 'markers': self.abx_channels,
+                'markers': self.abx_channels,
                 'removeInside': self.config.delintMode,
                 'detectArtifacts': self.config.autoArtifactDetection,
             }
@@ -1080,6 +1089,8 @@ class Session:
             return self.gates.apply(data, report)
         if step_name == 'clustering':
             return self.embedding.apply(data)
+        if step_name == 'curateThumbnails':
+            return self.results.apply(data)
         if step_name == 'pruneOutliers':
             return apply_pruning(
                 data, config, report, markers, self.abx_channels,

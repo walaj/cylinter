@@ -36,6 +36,8 @@ STATIC_FILES = {
     'cellmap.js': ('cellmap.js', 'text/javascript; charset=utf-8'),
     'embedding.js': ('embedding.js', 'text/javascript; charset=utf-8'),
     'clusters.js': ('clusters.js', 'text/javascript; charset=utf-8'),
+    'heatmap.js': ('heatmap.js', 'text/javascript; charset=utf-8'),
+    'results.js': ('results.js', 'text/javascript; charset=utf-8'),
     'histogram.js': ('histogram.js', 'text/javascript; charset=utf-8'),
 }
 LOCAL_HOSTS = {'localhost', '127.0.0.1'}
@@ -110,6 +112,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_clusters(session.clusters, *parts[2:])
         if parts[:2] == ['api', 'embedding'] and len(parts) in (3, 4):
             return self._get_clusters(session.embedding, *parts[2:])
+        if parts == ['api', 'results', 'info']:
+            return self._json(session.results.info())
+        if parts[:3] == ['api', 'results', 'cells'] and len(parts) == 4:
+            return self._send(session.results.cells(parts[3]))
+        if parts[:3] == ['api', 'results', 'thumbnails'] and len(parts) == 6:
+            return self._send(session.results.thumbnails(*parts[3:]))
         if parts[:2] == ['api', 'contrast'] and len(parts) == 5:
             what, channel, sample = parts[2:]
             if what in ('pixels', 'thumbnail'):
@@ -230,8 +238,7 @@ def make_server(session, port):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='cylinter-web',
-        description='Run the first CyLinter steps, from region selection to '
-                    'clustering, in a browser.'
+        description='Run CyLinter in a browser.'
     )
     parser.add_argument('config', type=pathlib.Path,
                         help='Path to the configuration YAML file')

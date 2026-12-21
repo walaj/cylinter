@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (100 tests; new helpers are checked against reference implementations of
+  (104 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -85,10 +85,9 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 - User choices persist in `outDir/cylinter_report.yml`.
 - `cylinter/web/` — browser interface for selectROIs, intensityFilter,
   areaFilter, cycleCorrelation, pruneOutliers, metaQC, setContrast, gating and
-  clustering (branch `web-ui`). Run
+  clustering, and for the results of the last three modules (branch `web-ui`). Run
   `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
-  nothing has been run yet. Continue with
-  `cylinter --module clustermap config.yml` (the rest needs no choices).
+  nothing has been run yet.
   - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
     selections. `server.py`: stdlib HTTP, localhost only. `static/`: plain
     JS and WebGL2, no build step.
@@ -128,6 +127,14 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
     needs about 50 bytes x cells x smallest cluster size, so `_check_size`
     refuses sizes that do not fit in memory. Silhouettes on screen are
     estimated from 5,000 cells. A 3D map is saved as a picture, not a film.
+  - The last step, "Results" (`results.py`, `static/results.js`), runs
+    clustermap, frequencyStats and curateThumbnails, unchanged, and shows what
+    they saved. Its name in `STEPS` is `curateThumbnails`. Old galleries and
+    statistics are deleted when the clusters or settings change
+    (`results_data` in `web_state.json`); otherwise a run that was interrupted
+    continues, thanks to `completed.txt`. curateThumbnails notes the markers
+    and CellIDs of each gallery in the attributes of its zarr file.
+    `static/heatmap.js` is shared with clustering.
   - `state()` runs often: use `sample_names()` there, not `_step_cells()`.
   - Hotkeys: put the letter in `aria-keyshortcuts` on a button or checkbox;
     `app.js` clicks it and the CSS shows the letter on buttons.
@@ -161,7 +168,10 @@ Helpers added by this fork (prefer them over re-implementing):
   `areaFilter` used the DNA column when sliders were untouched; artifact
   masks scaled to the last-viewed sample's shape; mask/seed layers lacked
   scale; layer-count `pop()`s broke without seg; a cell with zero DNA
-  intensity or area crashed the final histogram of those two filters.
+  intensity or area crashed the final histogram of those two filters;
+  curateThumbnails could not be run twice with NumPy 2 (`completed.txt`);
+  frequencyStats crashed if `controlGroups` matched no group or if every cell
+  was unclassified.
 - Measured on 4.5 M synthetic cells (peak RSS, upstream -> branch, outputs
   identical): aggregateData 6.1 -> 2.7 GB, pruneOutliers 8.3 -> 3.7,
   metaQC 8.2 -> 2.5, intensityFilter 5.4 -> 4.1, areaFilter 4.9 -> 3.8,
@@ -184,7 +194,8 @@ Helpers added by this fork (prefer them over re-implementing):
   and 3D, UMAP and t-SNE, and through the napari buttons).
 - `gating` with gates and classes was compared with the code before the web
   split (identical), but not yet on biologically chosen gates.
-  `curateThumbnails` output was only checked to run.
+  The plots, tables and thumbnails of clustermap, frequencyStats
+  and curateThumbnails were byte-identical to the code before the web split.
 - Not yet profiled for memory: PCA, gating, clustering, clustermap,
   frequencyStats, and selectROIs' plotting stage (its remaining peak).
 - Threads (only `cylinter/web` has them) must hold `utils.TIFF_LOCK` while

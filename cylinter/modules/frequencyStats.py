@@ -23,6 +23,33 @@ from ..utils import (
 logger = logging.getLogger(__name__)
 
 
+def find_groups(self, i):
+    """Groups compared by the i-th binary declaration of sampleMetadata.
+
+    Returns (test, control, reason); without two groups to compare, the first
+    two are None and the reason says why."""
+
+    # get unique declaration categories (should be 2 per test)
+    comparison = natsorted(set(
+        [j.split(', ')[i] for j in self.sampleStatuses.values()
+         if '-UNK' not in j.split(', ')[i]]))
+
+    if len(comparison) < 2:
+        return None, None, (
+            f'All samples are in one group ({comparison[0]}).' if comparison
+            else 'No sample has a declared group.')
+
+    # assign test and control groups
+    test = [j for j in comparison if j not in self.controlGroups]
+    control = [j for j in comparison if j in self.controlGroups]
+    if not test or not control:
+        return None, None, (
+            f'controlGroups must list one of {" and ".join(comparison)}, '
+            'not all or none of them.')
+
+    return test[0], control[0], None
+
+
 def frequencyStats(data, self, args):
 
     print()
@@ -45,19 +72,9 @@ def frequencyStats(data, self, args):
             for i in range(
               len(list(self.sampleStatuses.values())[0].split(', '))):
 
-                # get unique declaration categories (should be 2 per test)
-                comparison = set(
-                    [j.split(', ')[i] for j in self.sampleStatuses.values()
-                     if '-UNK' not in j.split(', ')[i]])
+                test, control, reason = find_groups(self, i)
 
-                if len(comparison) > 1:
-
-                    # assign test and control groups
-                    test = [
-                        i for i in comparison if i not in
-                        self.controlGroups][0]
-                    control = [
-                        i for i in comparison if i in self.controlGroups][0]
+                if reason is None:
 
                     # create frequency stats directory if it hasn't already
                     frequency_dir = os.path.join(
@@ -201,6 +218,12 @@ def frequencyStats(data, self, args):
                             ratio_list.append(ratio)
                             dif_list.append(dif)
                             pval_list.append(pval)
+
+                    if not cluster_list:
+                        logger.info(
+                            f'No {type} populations found. '
+                            'Statistics will not be computed.')
+                        continue
 
                     # create stats dataframe
                     statistics = pd.DataFrame(
@@ -400,10 +423,7 @@ def frequencyStats(data, self, args):
                         print()
 
                 else:
-                    logger.info(
-                        'Only one binary declaration ' +
-                        f'class represented for {list(comparison)[0]}. ' +
-                        'Statistics will not be computed.')
+                    logger.info(f'{reason} Statistics will not be computed.')
                     print()
         print()
 

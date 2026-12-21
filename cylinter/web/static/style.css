@@ -47,9 +47,6 @@ header { grid-column: 1 / -1; display: flex; align-items: center; gap: 20px; pad
 #message { flex: 1; min-width: 0; text-align: right; color: var(--muted); max-height: 42px; overflow: auto; }
 #message.error { color: var(--upper); }
 #message button { margin-left: 8px; }
-#message code { display: block; user-select: all; color: var(--text); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#message:has(code) { font-size: 13px; line-height: 1.3; max-height: 50px; }
-#message:has(code) button { padding: 0 6px; font-size: 12px; }
 #apply { flex: none; }
 
 aside { overflow-y: auto; padding: 8px 12px 16px 16px; display: flex; flex-direction: column; gap: 20px; min-height: 0; }
@@ -152,6 +149,38 @@ body.embedding #legend { max-height: 32vh; }
 #turn label { display: flex; align-items: center; gap: 6px; }
 #turn input { width: 110px; }
 
+/* results: example cells beside the tissue image */
+body.results { grid-template-rows: 52px minmax(0, 1fr) 290px; }
+body.results #view, body.results #overlay { left: 50%; width: 50%; }
+body.results #cutoffs label, body.results #cutoffs .row, body.results #save { display: none; }
+body.results #legend { max-height: 32vh; }
+#gallery-pane { position: absolute; left: 0; width: 50%; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); background: #15181c; border-right: 1px solid var(--line); }
+#population-kinds { display: flex; gap: 4px; padding: 10px 10px 0; }
+#population-kinds button { padding: 3px 8px; font-size: 13px; }
+#gallery { overflow-y: auto; padding: 0 10px 16px; }
+#gallery .toggles { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 0; min-height: 42px; background: #15181c; }
+#gallery .toggles button { display: flex; align-items: center; gap: 6px; padding: 2px 8px; font-size: 13px; background: none; }
+#gallery .toggles button[aria-pressed=true] { background: var(--raised); color: var(--text); }
+#gallery .toggles button[aria-pressed=false] { color: var(--muted); }
+#gallery .toggles button[aria-pressed=false] .swatch { opacity: 0.25; }
+#gallery .swatch { margin: 0; }
+#gallery h3 { font-size: 14px; font-weight: 600; margin: 8px 0 6px; }
+#gallery h3 small { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 8px; }
+#gallery .examples { display: grid; grid-template-columns: repeat(auto-fill, minmax(82px, 1fr)); gap: 4px; }
+#gallery .examples p { grid-column: 1 / -1; color: var(--muted); max-width: 58ch; }
+#gallery .examples button { padding: 0; border: 2px solid transparent; border-radius: 3px; background: none; line-height: 0; }
+#gallery .examples button:hover { border-color: var(--line); }
+#gallery .examples button[aria-pressed=true] { border-color: var(--action); }
+#gallery .examples canvas { width: 100%; image-rendering: pixelated; }
+#share-chart, #result-heatmap { position: absolute; height: 100%; }
+#share-chart { width: 36%; }
+#result-heatmap { left: 36%; width: 64%; }
+body.one-sample #result-heatmap { left: 0; width: 100%; }
+body.one-sample #share-chart { display: none; }
+#comparison { position: absolute; right: calc(64% + 20px); top: 4px; max-width: 14%; font-size: 13px; padding: 2px 6px; }
+#about-population { font-size: 13px; color: var(--muted); overflow-y: auto; max-height: 150px; }
+#copy-folder { justify-self: start; font-size: 13px; padding: 2px 8px; }
+
 /* contrast: thumbnails of every sample, and handles colored like the levels */
 body.contrast .cells { display: none; }
 body.contrast #cutoffs .lower, body.contrast #cutoffs .upper, body.gates #cutoffs .lower { color: var(--text); }
@@ -188,7 +217,7 @@ body.types { grid-template-rows: 52px minmax(0, 1fr) 290px; }
 
 @media (max-width: 700px) {
   body { height: auto; overflow: auto; grid-template: auto 60vh auto auto / minmax(0, 1fr); }
-  body.regions, body.clusters, body.embedding, body.setup, body.types { grid-template-rows: auto 60vh auto auto; }
+  body.regions, body.clusters, body.embedding, body.results, body.setup, body.types { grid-template-rows: auto 60vh auto auto; }
   #regions { flex-wrap: wrap; gap: 16px; }
   header { flex-wrap: wrap; padding: 8px 16px; }
   #steps { height: 48px; }

@@ -3,31 +3,16 @@
 
 import { typeColor } from './celltypes.js';
 import { CellMap, NONE, css, paletteColor, percent } from './cellmap.js';
+import { HeatMap, prepare } from './heatmap.js';
 
 const NOTHING = 65535;
 const SWEEP = { left: 16, right: 26, top: 38, bottom: 30 };
-const HEAT = { right: 16, top: 56, bottom: 10 };
 const ROWS = [
   { name: 'Clusters', key: 'clusters', color: '#eef1f4', show: v => v.toLocaleString() },
   { name: 'Cells in no cluster', key: 'unclustered', color: '#ff8a7a', show: percent },
   { name: 'Silhouette', key: 'silhouette', color: '#6db3ff', show: v => (v === null ? 'none' : v.toFixed(2)) },
 ];
-const LOW = [74, 134, 214], MIDDLE = [44, 50, 58], HIGH = [255, 196, 70];
-const heat = (z, limit) => {  // limit: standard deviations with full color
-  const t = Math.min(Math.abs(z) / limit, 1), end = z < 0 ? LOW : HIGH;
-  return css(MIDDLE.map((v, k) => Math.round(v + (end[k] - v) * t)));
-};
 const share = (n, of) => percent(n / (of || 1));
-
-function prepare(canvas) {
-  const ratio = devicePixelRatio || 1, { clientWidth: width, clientHeight: height } = canvas;
-  canvas.width = width * ratio; canvas.height = height * ratio;
-  const c = canvas.getContext('2d');
-  c.scale(ratio, ratio);
-  c.font = `12px ${getComputedStyle(document.documentElement).fontFamily}`;
-  c.textBaseline = 'middle';
-  return { c, width, height };
-}
 
 export class Embedding extends CellMap {
   colorBy = 'Cluster';
@@ -35,11 +20,14 @@ export class Embedding extends CellMap {
   // onSize(size): a size was picked in the chart
   constructor({ sweep, heatmap, onSize, ...rest }) {
     super(rest);
-    Object.assign(this, { sweep, heatmap, onSize });
+    Object.assign(this, { sweep, onSize });
+    this.heat = new HeatMap(heatmap, {
+      title: 'Markers of each cluster, compared with the other clusters',
+      onPick: id => this.selectCluster(id), describe: id => this.describe(id),
+    });
     this.tried = new Map();  // { size: { clusters, unclustered, silhouette } }
-    const observer = new ResizeObserver(() => this.drawChart());
-    observer.observe(sweep);
-    observer.observe(heatmap);
+    new ResizeObserver(() => this.drawSweep()).observe(sweep);
+    new ResizeObserver(() => this.heat.draw()).observe(heatmap);
     this.listen();
   }
 
@@ -231,55 +219,19 @@ export class Embedding extends CellMap {
     });
   }
 
-  heatLayout(c) {
-    const { summary, info: { channels } } = this;
-    const left = Math.min(Math.max(...channels.map(m => c.measureText(m).width)) + 22, 130);
-    return {
-      left, w: Math.min((this.heatmap.clientWidth - left - HEAT.right) / summary.order.length, 60),
-      h: Math.min((this.heatmap.clientHeight - HEAT.top - HEAT.bottom) / channels.length, 26),
-    };
+  drawHeat() {
+    if (!this.summary) return;
+    const { order, z, means } = this.summary;
+    this.heat.show({ order, z, means, channels: this.info.channels, color: paletteColor, picked: this.cluster });
   }
 
-  drawHeat() {
-    if (!this.heatmap.clientWidth) return;
-    const { c, width } = prepare(this.heatmap);
-    if (!this.summary?.order.length) return;
-    const { order, z, means, silhouette } = this.summary, { channels } = this.info, { left, w, h } = this.heat = this.heatLayout(c);
-    const gap = w > 8 ? 1 : 0;
-    // with few clusters, none can be far from their mean
-    const limit = Math.min(2.5, (order.length - 1) / Math.sqrt(order.length) || 1);
-    order.forEach((id, column) => {
-      const x = left + column * w;
-      c.globalAlpha = this.cluster === null || this.cluster === id ? 1 : 0.35;
-      c.fillStyle = css(paletteColor(id));
-      c.fillRect(x, HEAT.top - 5, w - gap, 3);
-      if (w > c.measureText(id).width + 2) { c.fillStyle = '#eef1f4'; c.textAlign = 'center'; c.fillText(id, x + w / 2, HEAT.top - 14); }
-      z[id].forEach((v, row) => { c.fillStyle = heat(v, limit); c.fillRect(x, HEAT.top + row * h, w - gap, h - (h > 8 ? 1 : 0)); });
-      c.globalAlpha = 1;
-    });
-    c.fillStyle = '#b4bec9'; c.textAlign = 'right';
-    const every = Math.ceil(13 / h);
-    channels.forEach((name, row) => { if (row % every === 0) c.fillText(name, left - 8, HEAT.top + (row + 0.5) * h, left - 10); });
-
-    c.textAlign = 'left'; c.fillStyle = '#eef1f4';
-    const over = this.overCell && this.byId.get(this.overCell.id);
-    let text = 'Markers of each cluster, compared with the other clusters';
-    if (over) {
-      const v = z[over.id][this.overCell.row], score = silhouette[over.id];
-      text = `Cluster ${over.id}: ${over.size.toLocaleString()} cells (${share(over.size, this.cells.n)})`;
-      if (v !== undefined && order.length > 1) text += `. ${channels[this.overCell.row]} ${means[over.id][this.overCell.row].toFixed(2)} on average, ${Math.abs(v).toFixed(1)} SD ${v < 0 ? 'below' : 'above'} other clusters`;
-      if (score !== undefined) text += `. Silhouette ${score.toFixed(2)}`;
-    } else if (width > 560 && order.length > 1) {
-      const x = width - HEAT.right - 150;
-      c.fillText('Low', x - 30, 16); c.fillText('High', x + 118, 16);
-      for (let i = 0; i < 110; i++) { c.fillStyle = heat(i / 109 * 2 - 1, 1); c.fillRect(x + i, 10, 1.5, 11); }
-      c.fillStyle = '#eef1f4';
-    }
-    c.fillText(text, 16, 16);
+  describe(id) {
+    const { size } = this.byId.get(id), score = this.summary.silhouette[id];
+    return `Cluster ${id}: ${size.toLocaleString()} cells (${share(size, this.cells.n)})${score === undefined ? '' : `, silhouette ${score.toFixed(2)}`}`;
   }
 
   listen() {
-    const { sweep, heatmap } = this;
+    const { sweep } = this;
     const sizeAt = e => {
       const sizes = this.sizes();
       return sizes.length < 2 ? null : sizes.reduce((a, b) => (Math.abs(this.toX(b) - e.offsetX) < Math.abs(this.toX(a) - e.offsetX) ? b : a));
@@ -291,19 +243,5 @@ export class Embedding extends CellMap {
     });
     sweep.addEventListener('pointerleave', () => { this.overSize = null; this.drawSweep(); });
     sweep.addEventListener('click', e => { const size = sizeAt(e); if (size && size !== this.size) this.onSize(size); });
-
-    const cellAt = e => {
-      if (!this.summary?.order.length || !this.heat) return null;
-      const { left, w, h } = this.heat, id = this.summary.order[Math.floor((e.offsetX - left) / w)];
-      const row = Math.floor((e.offsetY - HEAT.top) / h);
-      return id === undefined || row < -2 || row >= this.info.channels.length ? null : { id, row };
-    };
-    heatmap.addEventListener('pointermove', e => {
-      const over = cellAt(e);
-      heatmap.style.cursor = over ? 'pointer' : 'default';
-      if (over?.id !== this.overCell?.id || over?.row !== this.overCell?.row) { this.overCell = over; this.drawHeat(); }
-    });
-    heatmap.addEventListener('pointerleave', () => { this.overCell = null; this.drawHeat(); });
-    heatmap.addEventListener('click', e => { const at = cellAt(e); if (at) this.selectCluster(at.id); });
   }
 }
