@@ -15,6 +15,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Callable
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pyarrow.parquet
@@ -29,6 +30,10 @@ from ..modules.cycleCorrelation import (
     find_dna_cycles, melt_last_ratio
 )
 from ..modules.intensityFilter import apply_intensity_cutoffs, intensityFilter
+from ..modules.logTransform import logTransform
+from ..modules.pruneOutliers import (
+    apply_pruning, plot_facets, pruneOutliers
+)
 from ..modules.selectROIs import (
     GlobalState, apply_roi_selections, artifact_polygons, selectROIs
 )
@@ -36,7 +41,8 @@ from ..pipeline import save_checkpoint
 from ..utils import (
     TIFF_LOCK,
     compute_gmm, get_filepath, image_shape, input_check,
-    marker_channel_number, open_tiff, read_markers, reorganize_dfcolumns,
+    marker_channel_number, open_tiff, prune_outliers, read_markers,
+    reorganize_dfcolumns,
     single_channel_pyramid, sort_qc_report
 )
 from . import regions
@@ -45,7 +51,7 @@ from .regions import ArtifactFiles, Draft, Selection, UserError
 logger = logging.getLogger(__name__)
 
 TILE_SIZE = 512
-NEXT_MODULE = 'logTransform'  # where the regular pipeline takes over
+NEXT_MODULE = 'metaQC'  # where the regular pipeline takes over
 AUTOMATED = 'Automated ROI Selections (neg.)'
 
 
@@ -54,7 +60,7 @@ class Step:
     module: Callable
     label: str
     input_module: str
-    kind: str = 'cutoffs'  # or 'regions'
+    kind: str = 'cutoffs'  # or 'regions' or 'percentiles'
     axis_label: str = ''
     bins_setting: str = ''
 
@@ -72,6 +78,7 @@ STEPS = OrderedDict((step.name, step) for step in (
          axis_label='log segmentation area', bins_setting='numBinsArea'),
     Step(cycleCorrelation, 'Cycle correlation', 'areaFilter',
          bins_setting='numBinsCorrelation'),
+    Step(pruneOutliers, 'Outliers', 'logTransform', kind='percentiles'),
 ))
 
 
@@ -159,6 +166,15 @@ class Session:
         save_checkpoint(aggregateData(None, self.config, self.config),
                         self.config, aggregateData)
 
+    def transform_cells(self):
+        """Run logTransform (not interactive) if its output is out of date."""
+        source = self._mtime('cycleCorrelation')
+        if source and (self._mtime('logTransform') or 0) < source:
+            logger.info('Log-transforming marker intensities')
+            data = pd.read_parquet(self.checkpoint('cycleCorrelation'))
+            save_checkpoint(logTransform(data, self.config, self.config),
+                            self.config, logTransform)
+
     # ---------------------------------------------------------------- files
 
     def checkpoint(self, module_name):
@@ -218,7 +234,7 @@ class Session:
 
     def _raw_columns(self, step, path):
         counterstain = self.config.counterstainChannel
-        if step.kind == 'regions':
+        if step.kind != 'cutoffs':
             return []
         if step.name == 'areaFilter':
             return ['Area']
@@ -306,6 +322,103 @@ class Session:
             'curves': [c for line in ax.get_lines()
                        if (c := gaussian(*line.get_data()))],
         }
+
+    # ------------------------------------------------------------- outliers
+    #
+    # Markers are pruned in order, so the cells shown for a marker are those
+    # that survive the saved cutoffs of the markers before it.
+
+    @once_per_key(maxsize=1)
+    def _prune_table(self, mtime):
+        config = self.config
+        return pd.read_parquet(
+            self.checkpoint('logTransform'),
+            columns=list(dict.fromkeys([
+                'Sample', config.xCoordinateCol, config.yCoordinateCol, 'Area'
+            ]))
+        ).reset_index(drop=True)
+
+    @once_per_key(maxsize=4)
+    def _marker_values(self, marker, mtime):
+        return pd.read_parquet(
+            self.checkpoint('logTransform'), columns=[marker]
+        )[marker].to_numpy()
+
+    @once_per_key(maxsize=256)
+    def _survivors(self, pruned, mtime):
+        """Packed bits: the cells left after ((marker, lower, upper), ...)."""
+        table = self._prune_table(mtime)
+        if not pruned:
+            return np.packbits(np.ones(len(table), dtype=bool))
+        rows = self._unpack(self._survivors(pruned[:-1], mtime), len(table))
+        marker = pruned[-1][0]
+        left = prune_outliers(pd.DataFrame({
+            'Sample': table['Sample'].iloc[rows],
+            marker: self._marker_values(marker, mtime)[rows]
+        }, index=rows), [pruned[-1]])
+        alive = np.zeros(len(table), dtype=bool)
+        alive[left.index] = True
+        return np.packbits(alive)
+
+    @staticmethod
+    def _unpack(bits, count):
+        return np.flatnonzero(np.unpackbits(bits, count=count))
+
+    def _pruned_before(self, marker, choices):
+        """Saved cutoffs that remove cells before this marker's turn."""
+        before = self.abx_channels[:self.abx_channels.index(marker)]
+        return tuple((ch, *choices[ch]) for ch in before
+                     if choices[ch] not in (None, [0.0, 100.0]))
+
+    def _marker_cells(self, marker):
+        """(table rows, values) of the cells that the marker's cutoffs see."""
+        if marker not in self.abx_channels:
+            raise UserError(f'Unknown marker {marker}.')
+        mtime = self._step_cells('pruneOutliers')[1]
+        choices = self._choices('pruneOutliers', self.abx_channels)
+        rows = self._unpack(
+            self._survivors(self._pruned_before(marker, choices), mtime),
+            len(self._prune_table(mtime)))
+        return (self._prune_table(mtime).iloc[rows],
+                self._marker_values(marker, mtime)[rows])
+
+    def outliers(self, marker, sample):
+        """Bytes: n float64 values, ascending, n float32 (x, y), n areas."""
+        table, values = self._marker_cells(marker)
+        mine = (table['Sample'] == sample).to_numpy()
+        values = values[mine].astype('<f8')
+        order = np.argsort(values, kind='stable')
+        table = table[mine].iloc[order]
+        x, y = self.config.xCoordinateCol, self.config.yCoordinateCol
+        return (values[order].tobytes() +
+                table[[x, y]].to_numpy('<f4').tobytes() +
+                table['Area'].to_numpy('<f4').tobytes())
+
+    def facets(self, marker, columns=96, rows=28):
+        """Small signal vs. area plots, on one signal axis, for all samples."""
+        table, values = self._marker_cells(marker)
+        if not len(values):
+            return {'range': [0, 1], 'columns': columns, 'samples': []}
+        low, high = float(np.nanmin(values)), float(np.nanmax(values))
+        high = max(high, low + 1e-6)
+        tallest = float(np.nanpercentile(table['Area'], 99.5)) * 1.2 or 1.0
+        names = table['Sample'].to_numpy()
+        plots = []
+        for sample in natsorted(pd.unique(names)):
+            mine = names == sample
+            signal = values[mine]
+            counts, _, _ = np.histogram2d(
+                np.minimum(table['Area'].to_numpy()[mine], tallest), signal,
+                bins=(rows, columns), range=((0, tallest), (low, high)))
+            shade = np.log1p(counts) / max(np.log1p(counts.max()), 1e-9)
+            plots.append({
+                'name': str(sample),
+                'density': np.ceil(shade * 100).astype(int).ravel().tolist(),
+                # where any percentile falls, close enough to draw a line
+                'quantiles': np.nan_to_num(np.percentile(
+                    signal, np.linspace(0, 100, 401))).tolist(),
+            })
+        return {'range': [low, high], 'columns': columns, 'samples': plots}
 
     # --------------------------------------------------------------- images
 
@@ -418,11 +531,13 @@ class Session:
         cells, _ = self._step_cells(step_name)
         if STEPS[step_name].kind == 'regions':
             return [str(s) for s in self.config.samplesForROISelection]
+        if STEPS[step_name].kind == 'percentiles':
+            return list(self.abx_channels)
         return natsorted(cells)
 
     def _is_reviewed(self, step_name, samples, choices):
         """{sample: whether its choices have been saved}"""
-        if STEPS[step_name].kind == 'cutoffs':
+        if STEPS[step_name].kind != 'regions':
             return {s: choices[s] is not None for s in samples}
         # "no regions needed" leaves no trace in the QC report, so reviewed
         # samples are recorded; a checkpoint made by napari covers them all
@@ -485,7 +600,11 @@ class Session:
         self._replace_file(self.record_path, json.dumps(record, indent=1))
 
     def _write_report(self, report, step_name):
-        report = sort_qc_report(report, module=step_name, order=None)
+        order = None
+        if STEPS[step_name].kind == 'percentiles':
+            # markers that have since been excluded go last
+            order = list(dict.fromkeys([*self.abx_channels, *report[step_name]]))
+        report = sort_qc_report(report, module=step_name, order=order)
         self._replace_file(self.report_path, yaml.dump(
             report, sort_keys=False, allow_unicode=False
         ))
@@ -494,6 +613,10 @@ class Session:
         """Why a step cannot be used, regardless of the steps before it."""
         if self._mtime(step.input_module) is None:
             return f'The {step.input_module} checkpoint is missing.'
+        if (step.input_module == 'logTransform' and
+                self._mtime('logTransform') < self._mtime('cycleCorrelation')):
+            return ('The logTransform checkpoint is older than the '
+                    'cycleCorrelation one. Restart CyLinter to update it.')
         if step.kind == 'regions':
             config = self.config
             if (config.autoArtifactDetection and
@@ -528,7 +651,8 @@ class Session:
             for step in STEPS.values():
                 info = {
                     'name': step.name, 'label': step.label, 'kind': step.kind,
-                    'axis': step.axis_label, 'samples': [], 'layers': [],
+                    'axis': step.axis_label, 'items': [], 'layers': [],
+                    'samples': [],
                     'status': 'locked', 'reason': blocked,
                 }
                 steps.append(info)
@@ -549,9 +673,12 @@ class Session:
                 if step.name == 'cycleCorrelation':
                     names = [layer['marker'] for layer in info['layers']]
                     info['axis'] = f'log10 ({names[0]} / {names[-1]})'
-                info['samples'] = [{
-                    'name': s, 'cells': len(cells[s].x), 'saved': reviewed[s],
-                    'cutoffs': choices[s] if step.kind == 'cutoffs' else None,
+                info['samples'] = natsorted(cells)
+                recheck = self._outdated_markers(step, choices)
+                # what is reviewed one by one: samples, or markers
+                info['items'] = [{
+                    'name': s, 'saved': reviewed[s], 'recheck': s in recheck,
+                    'cutoffs': None if step.kind == 'regions' else choices[s],
                     'edited': (step.kind == 'regions' and s in self.drafts
                                and self.drafts[s].edited),
                 } for s in samples]
@@ -563,6 +690,17 @@ class Session:
                 'removeInside': self.config.delintMode,
                 'detectArtifacts': self.config.autoArtifactDetection,
             }
+
+    def _outdated_markers(self, step, choices):
+        """Markers saved before the cutoffs of an earlier marker changed."""
+        if step.kind != 'percentiles':
+            return set()
+        seen = self._read_record().get('pruned_before', {})
+        return {
+            marker for marker in seen
+            if choices.get(marker) is not None and seen[marker] !=
+            [list(c) for c in self._pruned_before(marker, choices)]
+        }
 
     def _check_idle(self):
         if self.job and self.job['status'] == 'running':
@@ -577,10 +715,17 @@ class Session:
             raise UserError('Cutoffs must be finite numbers.')
         if lower > upper:
             raise UserError('The lower cutoff must not exceed the upper cutoff.')
+        percentiles = STEPS[step_name].kind == 'percentiles'
+        if percentiles and not 0 <= lower < upper <= 100:
+            raise UserError('Percentiles must be between 0 and 100, and the '
+                            'lower one must be below the upper one.')
 
         with self.lock:
             self._check_idle()
-            self._sample_cells(step_name, sample)
+            if percentiles:
+                self._marker_cells(sample)  # here "sample" is a marker
+            else:
+                self._sample_cells(step_name, sample)
             report = self._read_report()
             self._remember_output(step_name, self._choices(
                 step_name, self._samples(step_name), report))
@@ -588,6 +733,13 @@ class Session:
                 report[step_name] = {}
             report[step_name][sample] = [lower, upper]
             self._write_report(report, step_name)
+            if percentiles:
+                record = self._read_record()
+                record.setdefault('pruned_before', {})[sample] = [
+                    list(c) for c in self._pruned_before(
+                        sample, self._choices(step_name, self.abx_channels, report))
+                ]
+                self._write_record(record)
 
     # -------------------------------------------------------------- regions
 
@@ -760,11 +912,12 @@ class Session:
             )
             if step['status'] == 'locked':
                 raise UserError(step['reason'])
-            missing = [s['name'] for s in step['samples']
+            missing = [s['name'] for s in step['items']
                        if s['edited'] or not s['saved']]
             if missing:
                 raise UserError(
-                    'Save every sample first. Not saved: ' + ', '.join(missing)
+                    'Save cutoffs or regions for everything first. '
+                    'Not saved: ' + ', '.join(missing)
                 )
             self._start('apply', self.apply, step_name, step=step_name)
 
@@ -779,6 +932,13 @@ class Session:
         save_checkpoint(data, self.config, step.module)
         with self.lock:
             self._save_record(step_name, source, choices)
+        if step_name == 'cycleCorrelation':
+            self.transform_cells()
+        if step.kind == 'percentiles':  # slow, so only once the data are safe
+            after = len(data)
+            del data
+            self._plot_pruning(report)
+            return {'before': before, 'after': after}
         return {'before': before, 'after': len(data)}
 
     def _run_filter(self, step_name, data, report):
@@ -811,7 +971,34 @@ class Session:
         if step_name == 'areaFilter':
             return apply_area_cutoffs(
                 data, config, report, markers, samples, folder('area'))
+        if step_name == 'pruneOutliers':
+            return apply_pruning(
+                data, config, report, markers, self.abx_channels,
+                self.report_path)
         dna_cycles, ratios = melt_last_ratio(data, config)
         return apply_cycle_cutoffs(
             data, config, report, markers, samples, folder('cycles'),
             dna_cycles, ratios)
+
+    def _plot_pruning(self, report):
+        """Save the before and after plots that the napari module saves."""
+        folder = os.path.join(self.config.outDir, 'pruning', 'plots')
+        os.makedirs(folder, exist_ok=True)
+        plt.close('all')
+        data = pd.read_parquet(
+            self.checkpoint('logTransform'),
+            columns=['Sample', 'Condition', 'Area', *self.abx_channels])
+        for number, marker in enumerate(self.abx_channels, 1):
+            with self.lock:
+                if self.job:
+                    self.job = {**self.job, 'note':
+                                f'Saving plots for {marker} ({number} of '
+                                f'{len(self.abx_channels)})'}
+            lower, upper = report['pruneOutliers'][marker]
+            trimmed = prune_outliers(data, [(marker, lower, upper)])
+            for frame, name in ((data, 'raw'), (trimmed, 'trimmed')):
+                grid = plot_facets(frame, marker, self.config)
+                grid.fig.savefig(os.path.join(folder, f'{marker}_{name}.png'),
+                                 dpi=600, bbox_inches='tight')
+                plt.close(grid.fig)
+            data = trimmed

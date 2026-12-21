@@ -3,6 +3,7 @@
 import { REMOVED, VIRIDIS } from './viewer.js';
 
 const MARGIN = { left: 62, right: 20, top: 26, bottom: 40 };
+export const LOW = [85, 165, 255];  // cells below a percentile cutoff
 const COLORS = { lower: '#6db3ff', upper: '#ff8a7a', text: '#b4bec9', line: '#59636f' };
 
 function viridis(t) {
@@ -24,6 +25,8 @@ export class Histogram {
     this.canvas = canvas;
     this.data = this.gmm = this.cutoffs = null;
     this.values = null;  // ascending, so bars can be recounted at any zoom
+    this.areas = null;  // of the same cells; draws a scatter plot, not bars
+    this.dots = null;  // the scatter plot, kept while only cutoffs change
     this.view = null;  // visible range, or null for everything
     this.label = '';
     new ResizeObserver(() => this.draw()).observe(canvas);
@@ -131,6 +134,41 @@ export class Histogram {
     return from + (pixel - MARGIN.left) / this.plotWidth * (to - from);
   }
 
+  // Every cell marks a 2 x 2 px dot, so single outliers stay visible, and
+  // shading shows the density. Returns images of all cells in three colors.
+  scatter(width, height) {
+    const [from, to] = this.domain, { values, valid, areas } = this;
+    const key = [width, height, from, to].join();
+    if (this.dots?.key === key && this.dots.areas === areas) return this.dots;
+    if (this.tallest?.areas !== areas) {
+      const sorted = Float32Array.from(areas).sort();
+      this.tallest = { areas, value: (sorted[Math.floor(sorted.length * 0.995)] || 1) * 1.2 };
+    }
+    const top = this.tallest.value, grid = new Uint32Array(width * height);
+    let most = 1;
+    for (let i = this.below(from); i < valid && values[i] <= to; i++) {
+      const x = Math.min((values[i] - from) / (to - from) * width | 0, width - 2);
+      const y = Math.max(height - 2 - (areas[i] / top * (height - 2) | 0), 0);
+      for (const at of [y * width + x, y * width + x + 1, (y + 1) * width + x, (y + 1) * width + x + 1]) {
+        if (++grid[at] > most) most = grid[at];
+      }
+    }
+    const [low, high] = this.range;
+    const ramp = Array.from({ length: width }, (_, x) =>
+      viridis((from + (x + 0.5) / width * (to - from) - low) / (high - low)).match(/\d+/g).map(Number));
+    const paint = colorAt => {
+      const image = new ImageData(width, height);
+      grid.forEach((n, i) => {
+        if (n) image.data.set([...colorAt(i % width), 90 + 165 * Math.log(n) / Math.log(most + 1)], i * 4);
+      });
+      const canvas = Object.assign(document.createElement('canvas'), { width, height });
+      canvas.getContext('2d').putImageData(image, 0, 0);
+      return canvas;
+    };
+    this.dots = { key, areas, top, kept: paint(x => ramp[x]), low: paint(() => LOW), high: paint(() => REMOVED) };
+    return this.dots;
+  }
+
   draw() {
     const { canvas } = this, ratio = devicePixelRatio || 1;
     const width = canvas.clientWidth, height = canvas.clientHeight;
@@ -140,9 +178,10 @@ export class Histogram {
     const c = canvas.getContext('2d');
     c.scale(ratio, ratio);
     c.font = '12px "Avenir Next", Avenir, "Segoe UI", sans-serif';
-    const { counts, edges } = this.bars(), base = height - MARGIN.bottom, tall = base - MARGIN.top;
-    const top = counts.reduce((a, b) => Math.max(a, b), 1);
+    const { counts, edges } = this.areas ? { counts: [], edges: [] } : this.bars(), base = height - MARGIN.bottom, tall = base - MARGIN.top;
     const right = MARGIN.left + this.plotWidth;
+    const dots = this.areas && this.scatter(Math.floor(this.plotWidth), Math.floor(tall));
+    const top = dots ? dots.top : counts.reduce((a, b) => Math.max(a, b), 1);
 
     c.fillStyle = COLORS.text;
     c.strokeStyle = COLORS.line;
@@ -164,14 +203,28 @@ export class Histogram {
       c.fillRect(x, base - h, this.toPixel(edges[i + 1]) - x + 0.4, h);
     });
     const [low, high] = this.range;
-    const all = !this.cutoffs || this.cutoffs[0] === this.cutoffs[1];
-    if (!all) {
+    const all = !this.cutoffs || (!dots && this.cutoffs[0] === this.cutoffs[1]);
+    if (dots) {
+      const [a, b] = this.cutoffs ? this.cutoffs.map(v => this.toPixel(v)) : [0, width];
+      const part = (image, from, to) => {
+        [from, to] = [Math.max(from, MARGIN.left - 1), Math.min(to, right + 1)];
+        if (to <= from) return;
+        c.save();
+        c.beginPath(); c.rect(from, 0, to - from, height); c.clip();
+        c.drawImage(image, MARGIN.left, MARGIN.top);
+        c.restore();
+      };
+      part(dots.low, 0, a);
+      part(dots.kept, a, b);
+      part(dots.high, b, width);
+    }
+    if (!all && !dots) {
       c.globalAlpha = 0.55;
       bars(() => `rgb(${REMOVED})`);
       c.globalAlpha = 1;
     }
     c.save();
-    if (!all) {
+    if (!all && !dots) {
       const [a, b] = this.cutoffs.map(v => this.toPixel(v));
       c.beginPath(); c.rect(a, 0, b - a, height); c.clip();
       c.clearRect(a, 0, b - a, base);

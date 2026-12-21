@@ -54,27 +54,11 @@ def keys_before_key(dictionary, abx_channels, target_channel):
     return subset_dict
 
 
-def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_widget,percentiles_layout, arbitrary_widget, arbitrary_layout, plot_widget, plot_layout, pruning_dir, plot_dir, qc_report, report_path):
-    
-    check, markers_filepath = input_check(self)
-
-    # read marker metadata
-    markers, abx_channels = read_markers( 
-        markers_filepath=markers_filepath,
-        counterstain_channel=self.counterstainChannel,
-        markers_to_exclude=self.markersToExclude, data=None
-    ) 
-
-    napari.utils.notifications.show_info(f'Viewing data for marker {channel}')
-    
-    # clear existing channels from Napari window if they exist
-    viewer.layers.clear()
-
-    ###########################################################################
-    # plot raw signal distributions
+def plot_facets(df, channel, self):
+    """Plot signal intensity vs. segmentation area, one facet per sample."""
 
     hist_facet = (
-        dfTrim[['Sample', 'Condition', 'Area'] + [channel]]
+        df[['Sample', 'Condition', 'Area'] + [channel]]
         .sample(frac=1.0)
         .melt(id_vars=['Sample', 'Condition', 'Area'],
               var_name='channel', value_name='signal')
@@ -96,39 +80,37 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
     col_wrap = 5
     sns.set_style('white')
 
-    plt.close('all')
-    
-    g_raw = sns.FacetGrid(
+    g = sns.FacetGrid(
         hist_facet, col='for_plot', col_wrap=col_wrap, height=1.27,
         aspect=(1.27 / 1.27), sharex=True, sharey=False
     )
 
     # use hexbins for plotting
     if self.hexbins:
-        g_raw.map(
+        g.map(
             plt.hexbin, 'signal', 'Area', gridsize=self.hexbinGridSize,
             linewidths=0.02, color='dimgrey'
         )
 
     # use scatter points for plotting
     else:
-        g_raw.map(
+        g.map(
             plt.scatter, 'signal', 'Area', s=0.05, linewidths=0.0, color='k'
         )
 
-    g_raw.set_titles(
+    g.set_titles(
         col_template="{col_name}", fontweight='bold',
-        size=np.log(650 / len(g_raw.axes.flatten())), pad=0.0
+        size=np.log(650 / len(g.axes.flatten())), pad=0.0
     )
 
-    for ax in g_raw.axes.flatten():
+    for ax in g.axes.flatten():
         ax.tick_params(axis='both', which='major', labelsize=5.0, pad=-2)
 
         ax.set_xticks([])
         ax.set_yticks([])
 
-        ax.xaxis.label.set_size(np.log(750 / len(g_raw.axes.flatten())))
-        ax.yaxis.label.set_size(np.log(750 / len(g_raw.axes.flatten())))
+        ax.xaxis.label.set_size(np.log(750 / len(g.axes.flatten())))
+        ax.yaxis.label.set_size(np.log(750 / len(g.axes.flatten())))
 
         ax.xaxis.labelpad = 1.0
         ax.yaxis.labelpad = 1.0
@@ -143,13 +125,39 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
     # linear interpol. (between 1 and 30 rows at col_wrap = 5 plots/row)
     # for top/bottom subplot adjustment
     pad = (
-        1 + (math.ceil(len(g_raw.axes.flatten()) / col_wrap) - 1) * 
+        1 + (math.ceil(len(g.axes.flatten()) / col_wrap) - 1) * 
         (10 - 1) / (30 - 1)
     )
 
     plt.tight_layout(pad=pad)
     plt.subplots_adjust(left=0.04, right=0.98, hspace=0.8, wspace=0.3)
+
+    return g
+
+
+def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_widget,percentiles_layout, arbitrary_widget, arbitrary_layout, plot_widget, plot_layout, pruning_dir, plot_dir, qc_report, report_path):
     
+    check, markers_filepath = input_check(self)
+
+    # read marker metadata
+    markers, abx_channels = read_markers( 
+        markers_filepath=markers_filepath,
+        counterstain_channel=self.counterstainChannel,
+        markers_to_exclude=self.markersToExclude, data=None
+    ) 
+
+    napari.utils.notifications.show_info(f'Viewing data for marker {channel}')
+    
+    # clear existing channels from Napari window if they exist
+    viewer.layers.clear()
+
+    ###########################################################################
+    # plot raw signal distributions
+
+    plt.close('all')
+
+    g_raw = plot_facets(dfTrim, channel, self)
+
     # save raw figure dimensions to apply to 
     # trimmed figure in "next_channel" function below
     fig_size_inches = g_raw.fig.get_size_inches()  
@@ -330,92 +338,8 @@ def callback(self, viewer, channel, dfTrim, data, initial_callback, percentiles_
                 return_dropped=True
             )
 
-            # melt trimmed and rescaled dfTest
-            dfTest_channel = dfTest[
-                ['Sample', 'Condition', 'Area'] + [channel]].copy()
-            hist_facet = (
-                dfTest_channel
-                .sample(frac=1.0)
-                .melt(id_vars=['Sample', 'Condition', 'Area'],
-                      var_name='channel', value_name='signal')
-            )
+            g_trimmed = plot_facets(dfTest, channel, self)
 
-            # naturally sort hist_facet by sample
-            hist_facet['Sample'] = pd.Categorical(
-                hist_facet['Sample'], ordered=True,
-                categories=natsorted(hist_facet['Sample'].unique()))
-            hist_facet.sort_values('Sample', inplace=True)
-            hist_facet['Sample'] = hist_facet['Sample'].astype('str')
-
-            # create column for facet labels
-            hist_facet['for_plot'] = (
-                hist_facet['Sample'] + ', ' + hist_facet['Condition']
-            )
-            
-            sns.set_style('white')
-
-            # plot trimmed facets
-            g_trimmed = sns.FacetGrid(
-                hist_facet, col='for_plot', col_wrap=col_wrap,
-                height=1.27, aspect=(1.27 / 1.27), sharex=True, sharey=False
-            )
-
-            # use hexbins for plotting
-            if self.hexbins:
-                g_trimmed.map(
-                    plt.hexbin, 'signal', 'Area', gridsize=self.hexbinGridSize,
-                    linewidths=0.02, color='dimgrey'
-                )
-
-            # use scatter plots for plotting
-            else:
-                g_trimmed.map(
-                    plt.scatter, 'signal', 'Area', s=0.05, 
-                    linewidths=0.0, color='k'
-                )
-
-            g_trimmed.set_titles(
-                col_template="{col_name}", fontweight='bold',
-                size=np.log(650 / len(g_trimmed.axes.flatten())), pad=0.0)
-
-            for ax in g_trimmed.axes.flatten():
-                ax.tick_params(
-                    axis='both', which='major', labelsize=5.0, pad=-2
-                )
-
-                ax.set_xticks([])
-                ax.set_yticks([])
-
-                ax.xaxis.label.set_size(
-                    np.log(750 / len(g_trimmed.axes.flatten()))
-                )
-                ax.yaxis.label.set_size(
-                    np.log(750 / len(g_trimmed.axes.flatten()))
-                )
-
-                ax.xaxis.labelpad = 1.0
-                ax.yaxis.labelpad = 1.0
-
-                if self.hexbins:
-                    ax.spines['left'].set_visible(False)
-                    ax.spines['bottom'].set_visible(False)
-                else:
-                    ax.spines['left'].set_linewidth(0.1)
-                    ax.spines['bottom'].set_linewidth(0.1)
-
-                # linear interpol. (between 1 and 30 rows at 5 plots/row)
-                # for top/bottom subplot adjustment
-                pad = (
-                    1 + (math.ceil(len(g_trimmed.axes.flatten()) / col_wrap) 
-                         - 1) *
-                    (10 - 1) / (30 - 1)
-                )
-
-                plt.tight_layout(pad=pad)
-                plt.subplots_adjust(
-                    left=0.04, right=0.98, hspace=0.8, wspace=0.3
-                )
-            
             # remove old widgets from plot_layout
             count = plot_layout.count()
             # print('widget children:', plot_widget.children())
@@ -779,7 +703,18 @@ def pruneOutliers(data, self, args):
             # avoids, AttributeError: 'Window' object has 
             # no attribute '_qt_window'
 
-    ###########################################################################
+    return apply_pruning(
+        data, self, qc_report, markers, abx_channels, report_path
+    )
+
+
+def apply_pruning(data, self, qc_report, markers, abx_channels, report_path):
+    """Prune with the percentiles stored in qc_report['pruneOutliers'].
+
+    Shared by the napari module above and the browser interface
+    (cylinter/web), so both produce identical checkpoints.
+    """
+
     # prune outliers and rescale 0-1 per channel per sample
 
     for channel in abx_channels:

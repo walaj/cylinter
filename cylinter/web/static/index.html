@@ -18,20 +18,24 @@
 
 <aside>
   <section>
-    <h2>Samples</h2>
-    <ul id="samples"></ul>
+    <h2><span id="items-title">Samples</span> <kbd>↑ ↓</kbd></h2>
+    <ul id="items"></ul>
+  </section>
+  <section id="facets-section" hidden>
+    <h2>Samples <kbd>← →</kbd></h2>
+    <div id="facets"></div>
   </section>
   <section id="display">
     <h2>Display</h2>
-    <label class="check"><input type="checkbox" id="show-kept"> Kept cells</label>
-    <label class="check"><input type="checkbox" id="show-removed"> Removed cells</label>
+    <label class="check"><input type="checkbox" id="show-kept" aria-keyshortcuts="K"> Kept cells <kbd>K</kbd></label>
+    <label class="check"><input type="checkbox" id="show-removed" aria-keyshortcuts="X"> Removed cells <kbd>X</kbd></label>
     <label class="slide">Point size
       <input type="range" id="point-size" min="1" max="30" step="0.5"></label>
     <label class="slide">Point opacity
       <input type="range" id="point-opacity" min="0.05" max="1" step="0.05"></label>
     <hr>
     <div id="images"></div>
-    <label class="check" id="outlines-row"><input type="checkbox" id="show-outlines"> Cell outlines</label>
+    <label class="check" id="outlines-row"><input type="checkbox" id="show-outlines" aria-keyshortcuts="O"> Cell outlines <kbd>O</kbd></label>
   </section>
 </aside>
 
@@ -41,7 +45,7 @@
   <div id="view-tools">
     <button id="zoom-in" aria-label="Zoom in">+</button>
     <button id="zoom-out" aria-label="Zoom out">&minus;</button>
-    <button id="fit">Fit</button>
+    <button id="fit" aria-keyshortcuts="F">Fit</button>
   </div>
   <div id="scale-bar" hidden><span></span></div>
 </main>
@@ -52,11 +56,11 @@
     <section>
       <h2 id="regions-title">Regions to remove</h2>
       <div id="tools" role="group" aria-label="Drawing tools">
-        <button data-tool="move">Select</button>
-        <button data-tool="polygon">Polygon</button>
-        <button data-tool="lasso">Lasso</button>
-        <button data-tool="rectangle">Rectangle</button>
-        <button data-tool="ellipse">Ellipse</button>
+        <button data-tool="move" aria-keyshortcuts="V">Select</button>
+        <button data-tool="polygon" aria-keyshortcuts="P">Polygon</button>
+        <button data-tool="lasso" aria-keyshortcuts="L">Lasso</button>
+        <button data-tool="rectangle" aria-keyshortcuts="R">Rectangle</button>
+        <button data-tool="ellipse" aria-keyshortcuts="E">Ellipse</button>
         <button id="delete">Delete</button>
       </div>
       <p id="hint"></p>
@@ -74,7 +78,7 @@
         <output id="sensitivity-value"></output>
       </div>
       <div class="line" id="seed-row">
-        <button data-tool="seed">Add seed</button>
+        <button data-tool="seed" aria-keyshortcuts="A">Add seed</button>
         <label>Spread <input type="range" id="tolerance" min="0"></label>
         <output id="tolerance-value"></output>
       </div>
@@ -82,13 +86,13 @@
   </div>
   <form id="cutoffs">
     <p id="counts"></p>
-    <label class="lower">Lower cutoff <input id="lower" type="number" step="any"></label>
-    <label class="upper">Upper cutoff <input id="upper" type="number" step="any"></label>
+    <label class="lower"><span>Lower cutoff</span> <input id="lower" type="number" step="any"></label>
+    <label class="upper"><span>Upper cutoff</span> <input id="upper" type="number" step="any"></label>
     <div class="row">
-      <button type="button" id="suggest" title="Use the cutoffs suggested by the mixture model">Use suggested</button>
-      <button type="button" id="undo" title="Ctrl+Z or Cmd+Z">Undo</button>
+      <button type="button" id="suggest" aria-keyshortcuts="U" title="Use the cutoffs suggested by the mixture model">Use suggested</button>
+      <button type="button" id="undo" aria-keyshortcuts="Z" title="Z, Ctrl+Z or Cmd+Z">Undo</button>
     </div>
-    <button type="submit" id="save" class="primary">Save cutoffs</button>
+    <button type="submit" id="save" class="primary" aria-keyshortcuts="S">Save cutoffs</button>
   </form>
 </footer>
 </body>

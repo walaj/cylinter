@@ -124,7 +124,8 @@ export class Viewer {
     this.draw();
   }
 
-  setPoints(xy, values, valid, range) {
+  // `low` is the color of cells removed by the lower cutoff
+  setPoints(xy, values, valid, range, low = REMOVED) {
     const gl = this.gl;
     // log(0) is -Infinity, which shaders do not handle reliably
     const shaderValues = Float32Array.from(values, v => Math.max(v, -1e30));
@@ -132,7 +133,7 @@ export class Viewer {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[i]);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
     });
-    this.points = { count: values.length, first: 0, last: valid, valid, range, groups: null };
+    this.points = { count: values.length, first: 0, last: valid, valid, range, groups: null, low };
     this.draw();
   }
 
@@ -355,7 +356,7 @@ export class Viewer {
 
   drawPoints(transform, ratio) {
     const gl = this.gl, { p, u } = this.pointProgram, s = this.style;
-    const { count, first, last, valid, range, groups } = this.points;
+    const { count, first, last, valid, range, groups, low } = this.points;
     gl.useProgram(p);
     gl.bindVertexArray(this.pointArray);
     gl.uniform4fv(u.transform, transform);
@@ -370,9 +371,10 @@ export class Viewer {
       if (to > from) gl.drawElements(gl.POINTS, to - from, gl.UNSIGNED_INT, from * 4);
     };
     if (s.removed) {
-      gl.uniform4f(u.flat_color, ...REMOVED.map(v => v / 255), 1);
-      if (groups) pick(groups.kept, groups.count);
-      else { run(0, first); run(last, valid); }
+      const paint = color => gl.uniform4f(u.flat_color, ...color.map(v => v / 255), 1);
+      if (!groups) { paint(low); run(0, first); }
+      paint(REMOVED);
+      if (groups) pick(groups.kept, groups.count); else run(last, valid);
     }
     if (s.kept) {
       gl.uniform4f(u.flat_color, 0, 0, 0, 0);

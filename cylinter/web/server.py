@@ -88,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
             _, what, step, sample = parts
             if what == 'cells':
                 return self._send(session.cells(step, sample))
-            if STEPS[step].kind == 'regions':
+            if STEPS[step].kind != 'cutoffs':
                 raise UserError('This step has no histogram.')
             if what == 'histogram':
                 return self._json(session.histogram(step, sample))
@@ -96,6 +96,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(session.gmm(step, sample))
         if parts[:2] == ['api', 'image'] and len(parts) == 3:
             return self._json(session.image(parts[2]))
+        if parts[:2] == ['api', 'outliers'] and len(parts) == 4:
+            return self._send(session.outliers(*parts[2:]))
+        if parts[:2] == ['api', 'facets'] and len(parts) == 3:
+            return self._json(session.facets(parts[2]))
         if parts[:2] == ['api', 'layer'] and len(parts) == 4:
             return self._json(session.layer(*parts[2:]))
         if parts[:2] == ['api', 'regions'] and len(parts) == 3:
@@ -133,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _has_cutoffs(step):
-        return step in STEPS and STEPS[step].kind == 'cutoffs'
+        return step in STEPS and STEPS[step].kind != 'regions'
 
     def _json(self, value, status=200):
         self._send(json.dumps(value).encode(), 'application/json', status)
@@ -169,7 +173,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='cylinter-web',
         description='Run the first CyLinter steps, from region selection to '
-                    'cycle correlation, in a browser.'
+                    'outlier pruning, in a browser.'
     )
     parser.add_argument('config', type=pathlib.Path,
                         help='Path to the configuration YAML file')
@@ -184,6 +188,7 @@ def main(argv=None):
     config_path = args.config.resolve()
     session = Session(Config.from_path(config_path), config_path)
     session.import_cells()
+    session.transform_cells()
     try:
         server = make_server(session, args.port)
     except OSError as e:

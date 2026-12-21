@@ -1,4 +1,4 @@
-import { Histogram } from './histogram.js';
+import { Histogram, LOW } from './histogram.js';
 import { Regions } from './regions.js';
 import { Viewer } from './viewer.js';
 
@@ -8,10 +8,12 @@ const url = (...parts) => '/api/' + parts.map(encodeURIComponent).join('/');
 
 let state = null;          // server state: steps, samples, saved choices
 let step = null, sample = null;
+let item = null;           // what is being reviewed: the sample, or for outliers a marker
 let cells = null;          // { values, valid } of the open sample
+let chosen = null;         // [lower, upper] as saved: values, or percentiles for outliers
 let suggested = null;
 let loading = 0;           // identifies the newest open() call
-const drafts = new Map();  // unsaved cutoffs, by step and sample
+const drafts = new Map();  // unsaved cutoffs, by step and item
 let undo = [];             // earlier cutoffs of the open sample
 let selection = null;      // regions and artifacts of the open sample, from the server
 
@@ -20,10 +22,14 @@ const viewer = new Viewer($('view'), {
 });
 const histogram = new Histogram($('histogram'), {
   onStart: () => remember(),
-  onChange: cutoffs => setCutoffs(cutoffs),
+  onChange: cutoffs => {
+    if (!byPercentile()) { setCutoffs(cutoffs); return; }
+    // only the handle that moved is converted, so the other keeps its value
+    setCutoffs(chosen.map((p, i) => (cutoffs[i] === histogram.cutoffs[i] ? p : toPercentile(cutoffs[i], i))));
+  },
 });
 const regions = new Regions(viewer, $('overlay'), {
-  onShapes: shapes => editRegions({ action: 'shapes', shapes }),
+  onShapes: shapes => { clearUnfinished(); editRegions({ action: 'shapes', shapes }); },
   onSeed: ([y, x]) => editRegions({ action: 'add-seed', channel: $('artifact-channel').value, y, x }, true),
   onSelect: () => renderRegions(),
 });
@@ -69,8 +75,9 @@ function element(tag, properties = {}, ...children) {
 // ---------------------------------------------------------------- navigation
 
 const stepInfo = (name = step) => state.steps.find(s => s.name === name);
-const sampleInfo = () => stepInfo()?.samples.find(s => s.name === sample);
+const itemInfo = () => stepInfo()?.items.find(s => s.name === item);
 const onRegions = () => stepInfo()?.kind === 'regions';
+const byPercentile = () => stepInfo()?.kind === 'percentiles';
 const draftKey = (name, inStep = step) => JSON.stringify([inStep, name]);
 const running = () => state.job?.status === 'running';
 
@@ -91,12 +98,15 @@ function renderNavigation() {
     return button;
   }));
 
-  $('samples').replaceChildren(...(stepInfo()?.samples || []).map(s => {
-    const note = isEdited(s) ? 'Not saved' : s.saved ? 'Saved' : 'To review';
-    const button = element('button', { onclick: () => open(step, s.name) },
-      element('span', { textContent: s.name, title: s.name }),
-      element('small', { textContent: note, className: isFinished(s) ? '' : 'todo' }));
-    if (s.name === sample) button.setAttribute('aria-current', 'true');
+  $('items-title').textContent = byPercentile() ? 'Markers, in order' : 'Samples';
+  $('items').replaceChildren(...(stepInfo()?.items || []).map(s => {
+    const note = isEdited(s) ? 'Not saved' : !s.saved ? 'To review' : s.recheck ? 'Check again' : 'Saved';
+    const button = element('button', {
+      onclick: () => open(step, s.name, byPercentile() ? sample : s.name),
+      title: s.recheck ? 'Cutoffs of an earlier marker changed since this one was saved, so it now sees different cells.' : s.name,
+    }, element('span', { textContent: s.name }),
+    element('small', { textContent: note, className: note === 'Saved' ? '' : 'todo' }));
+    if (s.name === item) button.setAttribute('aria-current', 'true');
     return element('li', {}, button);
   }));
   renderActions();
@@ -104,33 +114,47 @@ function renderNavigation() {
 
 function renderActions() {
   const info = stepInfo(), busy = running();
-  const left = (info?.samples || []).filter(s => !isFinished(s)).length;
+  const left = (info?.items || []).filter(s => !isFinished(s)).length;
   const applying = busy && state.job.kind === 'apply';
   $('apply').disabled = !info || info.status === 'locked' || busy || left > 0;
   $('apply').textContent = applying ? 'Applying…' : info ? `Apply ${info.label.toLowerCase()}` : 'Apply';
   $('apply').classList.toggle('primary', info?.status !== 'done');
-  $('apply').title = left ? `${left} sample${left > 1 ? 's' : ''} still to save` : '';
+  $('apply').title = left ? `${left} still to save` : '';
   $('save').textContent = onRegions() ? 'Save regions' : 'Save cutoffs';
-  $('save').disabled = busy || !cells || !(onRegions() ? selection : histogram.cutoffs);
+  $('save').disabled = busy || !cells || !(onRegions() ? selection : chosen);
   $('undo').disabled = busy || !(onRegions() ? selection?.canUndo : undo.length);
   $('suggest').disabled = !cells || !suggested;
+  $('suggest').textContent = byPercentile() ? 'Keep all' : 'Use suggested';
+  $('suggest').title = byPercentile() ? '' : 'Use the cutoffs suggested by the mixture model';
+  for (const [id, name] of [['lower', 'Lower'], ['upper', 'Upper']]) {
+    $(id).previousElementSibling.textContent = `${name} ${byPercentile() ? 'percentile' : 'cutoff'}`;
+  }
   $('lower').disabled = $('upper').disabled = !cells;
   if (onRegions()) renderRegions();
 }
 
 function openStep(name) {
-  const { samples } = stepInfo(name);
-  const same = name !== step && samples.every(s => s.saved) && samples.some(s => s.name === sample);
-  const next = same ? sample : (samples.find(s => !s.saved) || samples[0])?.name;
-  open(name, next || null);
+  const { items, samples, kind } = stepInfo(name);
+  const firstOpen = (items.find(s => !s.saved) || items[0])?.name || null;
+  if (kind === 'percentiles') {
+    open(name, name === step ? item : firstOpen, samples.includes(sample) ? sample : samples[0]);
+    return;
+  }
+  const same = name !== step && items.every(s => s.saved) && items.some(s => s.name === sample);
+  const next = same ? sample : firstOpen;
+  open(name, next, next);
 }
 
-async function open(newStep, newSample) {
+async function open(newStep, newItem, newSample) {
   const token = ++loading, current = () => token === loading;
   const newImage = sample !== newSample || !viewer.image, newLayers = newImage || step !== newStep;
-  [step, sample] = [newStep, newSample];
-  cells = suggested = selection = histogram.data = histogram.gmm = histogram.cutoffs = null;
-  undo = [];
+  const newItemOpened = step !== newStep || item !== newItem;
+  [step, item, sample] = [newStep, newItem, newSample];
+  cells = chosen = suggested = selection = histogram.data = histogram.gmm = histogram.cutoffs = histogram.areas = null;
+  if (newItemOpened) undo = [];
+  const pruning = byPercentile();
+  $('facets-section').hidden = !pruning;
+  if (pruning && item) marker = item;
   const drawing = onRegions();
   document.body.classList.toggle('regions', drawing);
   $('regions').hidden = !drawing;
@@ -145,10 +169,10 @@ async function open(newStep, newSample) {
   viewer.setPoints(new Float32Array(), new Float64Array(), 0, [0, 1]);
   histogram.draw();
   $('lower').value = $('upper').value = '';
-  $('counts').textContent = sample ? 'Loading cells…' : 'No samples are listed in samplesForROISelection, so this step keeps every cell.';
+  $('counts').textContent = item && sample ? 'Loading cells…' : pruning ? 'There are no markers to prune, so this step keeps every cell.' : 'No samples are listed in samplesForROISelection, so this step keeps every cell.';
   renderNavigation();
   if (newImage) { viewer.setImage(sample, null); $('scale-bar').hidden = true; }
-  if (!sample) { viewer.layers = []; $('images').replaceChildren(); return; }
+  if (!item || !sample) { viewer.layers = []; $('images').replaceChildren(); return; }
 
   const image = !newLayers ? null : (async () => {
     if (newImage) {
@@ -158,14 +182,15 @@ async function open(newStep, newSample) {
     }
     showImageControls(newImage);
   })();
+  if (pruning && !newLayers) showMarker(item);
 
   const data = Promise.all([
-    request(url('cells', step, sample)).then(r => r.arrayBuffer()),
-    drawing ? null : getJSON('histogram', step, sample),
+    request(pruning ? url('outliers', item, sample) : url('cells', step, sample)).then(r => r.arrayBuffer()),
+    drawing || pruning ? null : getJSON('histogram', step, sample),
   ]).then(([buffer, bars]) => {
     if (!current()) return;
-    const n = buffer.byteLength / 16;
-    const values = new Float64Array(buffer, 0, n), xy = new Float32Array(buffer, n * 8);
+    const n = buffer.byteLength / (pruning ? 20 : 16);
+    const values = new Float64Array(buffer, 0, n), xy = new Float32Array(buffer, n * 8, n * 2);
     if (drawing) {
       cells = { values, valid: n };
       viewer.setPoints(xy, values, n, [-1, 1]);  // one color: values are all 0
@@ -173,27 +198,32 @@ async function open(newStep, newSample) {
     }
     let valid = n;
     while (valid && Number.isNaN(values[valid - 1])) valid--;
+    if (pruning) bars = { counts: [], edges: valid ? [values[0], values[valid - 1]] : [0, 1] };
     const at = q => values[Math.min(Math.floor(q * valid), valid - 1)];
     // extreme cells would otherwise leave all others the same color
     const spread = 2.5 * (at(0.75) - at(0.25));
     let range = [Math.max(at(0.01), bars.edges[0], at(0.25) - spread), Math.min(at(0.99), at(0.75) + spread)];
     if (!(range[1] > range[0])) range = [bars.edges[0], bars.edges[bars.edges.length - 1]];
     cells = { values, valid };
-    viewer.setPoints(xy, values, valid, range);
+    viewer.setPoints(xy, values, valid, range, pruning ? LOW : undefined);
     Object.assign(histogram, { data: bars, values, valid, range, view: null, label: stepInfo().axis });
-    setCutoffs(drafts.get(draftKey(sample)) || sampleInfo().cutoffs, false);
-    histogram.focus();
+    if (pruning) {  // start from keeping everything, and with every outlier in view
+      suggested = [0, 100];
+      Object.assign(histogram, { areas: new Float32Array(buffer, n * 16, n), label: `log10 ${item} intensity, against cell area` });
+    }
+    setCutoffs(drafts.get(draftKey(item)) || itemInfo().cutoffs || suggested, false);
+    if (!pruning) histogram.focus();
   });
 
   // the mixture model can take a while on big samples; nothing waits for it
-  const model = drawing ? data.then(() => current() && showSelection()) :
+  const model = drawing ? data.then(() => current() && showSelection()) : pruning ? loadFacets() :
     Promise.all([getJSON('gmm', step, sample), data]).then(([fit]) => {
       if (!current()) return;
       suggested = fit.cutoffs;
       histogram.gmm = fit;
-      if (!histogram.cutoffs) { setCutoffs(suggested, false); histogram.focus(); }
+      if (!chosen) { setCutoffs(suggested, false); histogram.focus(); }
       else { histogram.draw(); renderActions(); }
-      const { samples } = stepInfo(), next = samples[samples.findIndex(s => s.name === sample) + 1];
+      const { items } = stepInfo(), next = items[items.findIndex(s => s.name === item) + 1];
       if (next) getJSON('gmm', step, next.name).catch(() => {});  // so it is ready when opened
     });
 
@@ -220,29 +250,53 @@ function countBelow(limit, inclusive) {
   return from;
 }
 
+// numpy.percentile of the open sample, step by step, so that the browser and
+// the pipeline draw the line at exactly the same value
+function fromPercentile(p) {
+  const { values, valid } = cells;
+  if (!valid || valid < values.length) return p ? Infinity : -Infinity;  // NaN: nothing is removed
+  const at = (valid - 1) * (p / 100), i = Math.min(Math.floor(at), valid - 1), t = at - i;
+  const a = values[i], b = values[Math.min(i + 1, valid - 1)];
+  return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t;
+}
+
+// the percentile that puts lower (0) or upper (1) cutoff next to a value
+function toPercentile(value, side) {
+  if (cells.valid < 2) return side * 100;
+  const rank = side ? countBelow(value, true) - 1 : countBelow(value, false);
+  const p = Math.min(Math.max(100 * rank / (cells.valid - 1), 0), 100);
+  const rounded = +p.toFixed(3);
+  return side ? Math.max(rounded, chosen[0] + 0.001) : Math.min(rounded, chosen[1] - 0.001);
+}
+
 function setCutoffs(cutoffs, isEdit = true) {
-  histogram.cutoffs = cutoffs;
+  chosen = cutoffs;
   if (isEdit) {
-    if (cutoffs) drafts.set(draftKey(sample), cutoffs); else drafts.delete(draftKey(sample));
+    if (cutoffs) drafts.set(draftKey(item), cutoffs); else drafts.delete(draftKey(item));
   }
+  const saved = cutoffs, pruning = byPercentile();
+  if (pruning && cutoffs) cutoffs = cutoffs.map(fromPercentile);
+  histogram.cutoffs = cutoffs;
   let first = 0, last = cells.valid;
   // same rule as the pipeline: equal cutoffs mean "keep everything"
-  if (cutoffs && cutoffs[0] !== cutoffs[1]) {
+  if (cutoffs && (pruning || cutoffs[0] !== cutoffs[1])) {
     first = countBelow(cutoffs[0], false);
     last = Math.max(first, countBelow(cutoffs[1], true));
   }
   viewer.setKept(first, last);
   histogram.draw();
-  if (document.activeElement !== $('lower')) $('lower').value = cutoffs ? +cutoffs[0].toFixed(4) : '';
-  if (document.activeElement !== $('upper')) $('upper').value = cutoffs ? +cutoffs[1].toFixed(4) : '';
+  if (document.activeElement !== $('lower')) $('lower').value = saved ? +saved[0].toFixed(4) : '';
+  if (document.activeElement !== $('upper')) $('upper').value = saved ? +saved[1].toFixed(4) : '';
   showCounts(cells.values.length, first + cells.valid - last,
     !cutoffs ? 'Working out suggested cutoffs…'
-      : cutoffs[0] === cutoffs[1] ? 'Equal cutoffs keep every cell' : '');
+      : pruning ? `${number(first)} low and ${number(cells.valid - last)} high outliers in ${sample}`
+        : cutoffs[0] === cutoffs[1] ? 'Equal cutoffs keep every cell' : '');
+  if (pruning) drawFacets();
   if (isEdit) renderNavigation(); else renderActions();
 }
 
 function remember() {
-  undo.push(histogram.cutoffs);
+  undo.push(chosen);
   if (undo.length > 100) undo.shift();
 }
 function undoLast() {
@@ -253,12 +307,15 @@ function undoLast() {
 
 for (const [index, id] of ['lower', 'upper'].entries()) {
   $(id).addEventListener('change', () => {
-    const value = $(id).valueAsNumber, now = histogram.cutoffs || suggested;
+    const value = $(id).valueAsNumber, now = chosen || suggested;
     if (!cells || !now) return;
     const next = [...now];
     if (Number.isFinite(value)) next[index] = value;
-    if (next[0] > next[1]) {
-      fail(new Error('The lower cutoff must not exceed the upper cutoff.'));
+    const problem = byPercentile()
+      ? !(next[0] >= 0 && next[0] < next[1] && next[1] <= 100) && 'Percentiles must be between 0 and 100, and the lower one must be below the upper one.'
+      : next[0] > next[1] && 'The lower cutoff must not exceed the upper cutoff.';
+    if (problem) {
+      fail(new Error(problem));
       $(id).value = +now[index].toFixed(4);
       return;
     }
@@ -275,7 +332,7 @@ addEventListener('keydown', e => {
     e.preventDefault();
     undoLast();
   } else if (onRegions() && !typing && !(e.key === 'Enter' && e.target.closest('button') && !regions.draft)) {
-    if (regions.key(e)) e.preventDefault();
+    if (regions.key(e)) { e.preventDefault(); clearUnfinished(); }
     else if ((e.key === 'Backspace' || e.key === 'Delete') && !$('delete').disabled) {
       e.preventDefault();
       $('delete').click();
@@ -283,33 +340,123 @@ addEventListener('keydown', e => {
   }
 });
 
+// Single keys press the visible button or checkbox that names them in
+// aria-keyshortcuts, so a key can never do more than a click.
+let pointerDown = false, lastInput = '';
+for (const type of ['pointerdown', 'pointerup', 'pointercancel']) {
+  addEventListener(type, () => { pointerDown = type === 'pointerdown'; lastInput = 'pointer'; }, true);
+}
+addEventListener('blur', () => { pointerDown = false; });
+addEventListener('keydown', () => { lastInput = 'key'; }, true);
+const UNFINISHED = 'Finish the region first, or press Esc to discard it.';
+function clearUnfinished() {
+  if ($('message').textContent === UNFINISHED) say();
+}
+// or the next key would pick another marker from the list
+addEventListener('change', e => { if (e.target.matches('select') && lastInput === 'pointer') e.target.blur(); });
+
+addEventListener('keydown', e => {
+  // a held key must not save one sample after another
+  if (e.defaultPrevented || e.repeat || e.metaKey || e.ctrlKey || e.altKey || pointerDown || !state) return;
+  const field = e.target.closest('select, input[type=number], input[type=range]');
+  const letter = /^[a-z]$/i.test(e.key);
+  if (field && (field.matches('select') || !letter)) return;  // digits and arrows belong to the field
+  let act = null;
+  if (letter) {
+    const target = [...document.querySelectorAll(`[aria-keyshortcuts="${e.key.toUpperCase()}"]`)]
+      .find(t => t.getClientRects().length && !t.disabled);
+    if (target) act = () => { if (field) field.blur(); target.click(); };  // blur commits a typed number
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    const items = stepInfo()?.items || [];
+    const next = items[items.findIndex(s => s.name === item) + (e.key === 'ArrowUp' ? -1 : 1)];
+    if (next) {
+      act = () => {
+        open(step, next.name, byPercentile() ? sample : next.name);
+        document.querySelector('#items [aria-current]')?.scrollIntoView({ block: 'nearest' });
+      };
+    }
+  } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && byPercentile()) {
+    const { samples } = stepInfo();
+    const next = samples[samples.indexOf(sample) + (e.key === 'ArrowLeft' ? -1 : 1)];
+    if (next) act = () => open(step, item, next);
+  } else if ('+=-'.includes(e.key)) act = () => $(e.key === '-' ? 'zoom-out' : 'zoom-in').click();
+  if (!act) return;
+  e.preventDefault();
+  if (regions.draft && !/^[fkxo+=-]$/i.test(e.key)) say(UNFINISHED);
+  else act();
+});
+
 $('cutoffs').addEventListener('submit', async e => {
   e.preventDefault();
   document.activeElement.blur();  // commit a number still being typed
   if ($('save').disabled) return;
-  const [savedStep, savedSample, cutoffs] = [step, sample, histogram.cutoffs];
+  const [savedStep, savedItem, cutoffs] = [step, item, chosen];
   $('save').disabled = true;
   try {
     if (onRegions()) {
       await editRegions({ action: 'save' });
-      if (sampleInfo()?.edited || !sampleInfo()?.saved) return;  // the error is on screen
+      if (itemInfo()?.edited || !itemInfo()?.saved) return;  // the error is on screen
     } else {
-      state = await post(['cutoffs', savedStep, savedSample], { lower: cutoffs[0], upper: cutoffs[1] });
-      const key = draftKey(savedSample, savedStep), draft = drafts.get(key);
+      state = await post(['cutoffs', savedStep, savedItem], { lower: cutoffs[0], upper: cutoffs[1] });
+      const key = draftKey(savedItem, savedStep), draft = drafts.get(key);
       if (draft && draft[0] === cutoffs[0] && draft[1] === cutoffs[1]) drafts.delete(key);
     }
-    say(`Saved ${savedSample}.`);
+    say(`Saved ${savedItem}.`);
     renderNavigation();
-    if (step !== savedStep || sample !== savedSample) return;
-    const { samples } = stepInfo(), here = samples.findIndex(s => s.name === sample);
-    const next = [...samples.slice(here + 1), ...samples.slice(0, here)].find(s => !isFinished(s));
-    if (next) open(step, next.name);
-    else if (stepInfo().status !== 'done') say(`Every sample is saved. ${$('apply').textContent} to continue.`);
+    if (step !== savedStep || item !== savedItem) return;
+    const { items } = stepInfo(), here = items.findIndex(s => s.name === item);
+    const next = [...items.slice(here + 1), ...items.slice(0, here)].find(s => !isFinished(s));
+    if (next) open(step, next.name, byPercentile() ? sample : next.name);
+    else if (stepInfo().status !== 'done') say(`Everything is saved. ${$('apply').textContent} to continue.`);
   } catch (error) {
     fail(error);
     renderActions();
   }
 });
+
+// ------------------------------------------------------------------ outliers
+
+let facets = null;  // small plots of the open marker, one per sample
+
+async function loadFacets() {
+  const token = loading;
+  if (facets?.item !== item) { facets = null; $('facets').replaceChildren(); }
+  // earlier markers' cutoffs may have changed, so always ask again
+  const loaded = await getJSON('facets', item);
+  if (token !== loading) return;
+  facets = { item, ...loaded };
+  $('facets').replaceChildren(...facets.samples.map(plot => {
+    const { columns } = facets, rows = plot.density.length / columns;
+    plot.canvas = element('canvas', { width: columns * 2, height: rows * 2 });
+    const button = element('button', { onclick: () => open(step, item, plot.name) }, plot.name, plot.canvas);
+    if (plot.name === sample) button.setAttribute('aria-current', 'true');
+    return button;
+  }));
+  drawFacets();
+}
+
+// one percentile falls at a different intensity in every sample
+function drawFacets() {
+  if (!facets || facets.item !== item || !chosen) return;
+  const { columns, range: [low, high] } = facets;
+  for (const { canvas, density, quantiles } of facets.samples) {
+    const c = canvas.getContext('2d'), rows = density.length / columns;
+    const lines = chosen.map(p => {
+      const at = p / 100 * (quantiles.length - 1), i = Math.min(Math.floor(at), quantiles.length - 2);
+      return (quantiles[i] + (quantiles[i + 1] - quantiles[i]) * (at - i) - low) / (high - low) * canvas.width;
+    });
+    c.clearRect(0, 0, canvas.width, canvas.height);
+    density.forEach((shade, i) => {
+      if (!shade) return;
+      c.fillStyle = `rgba(200, 212, 224, ${0.3 + 0.7 * shade / 100})`;
+      c.fillRect(i % columns * 2, (rows - 1 - Math.floor(i / columns)) * 2, 2, 2);
+    });
+    lines.forEach((x, i) => {
+      c.fillStyle = i ? '#ff8a7a' : '#6db3ff';
+      c.fillRect(Math.min(Math.max(x - 0.5, 0), canvas.width - 1), 0, 1, canvas.height);
+    });
+  }
+}
 
 // ------------------------------------------------------------------- regions
 
@@ -454,8 +601,8 @@ $('apply').onclick = async () => {
 };
 
 async function followJob() {
-  if (state.job.kind === 'apply') say('Filtering cells and writing the checkpoint…');
   while (running()) {
+    if (state.job.kind === 'apply') say(state.job.note || 'Filtering cells and writing the checkpoint…');
     await new Promise(resolve => setTimeout(resolve, 300));
     state = await getJSON('state');
   }
@@ -485,10 +632,12 @@ async function followJob() {
 
 const settings = {
   'show-kept': true, 'show-removed': true, 'point-size': 4, 'point-opacity': 0.7, 'show-outlines': false,
-  'show-kept-regions': false,  // cells would hide the tissue that is being judged
+  // where kept cells would hide the tissue that is being judged
+  'show-kept-regions': false, 'show-kept-percentiles': false,
 };
 try { Object.assign(settings, JSON.parse(localStorage.cylinter || '{}')); } catch { /* use defaults */ }
-const settingName = id => (id === 'show-kept' && state && onRegions() ? 'show-kept-regions' : id);
+const settingName = id => (id === 'show-kept' && state && (onRegions() || byPercentile())
+  ? `show-kept-${stepInfo().kind}` : id);
 
 function applySettings() {
   $('show-kept').checked = settings[settingName('show-kept')];

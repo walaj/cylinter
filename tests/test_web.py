@@ -23,7 +23,7 @@ from cylinter.utils import (
 )
 from cylinter.web import regions
 from cylinter.web.regions import UserError
-from cylinter.web.session import Session, gaussian
+from cylinter.web.session import STEPS, Session, gaussian
 
 SIDE = 700
 CUTOFFS = {'intensityFilter': {'s1': [7.6, 8.5], 's2': [0.0, 0.0]},
@@ -247,7 +247,7 @@ def test_http(session):
         assert call('POST', path, body, Origin='http://evil.example', **kind)[0] == 409
         status, reply = call('POST', path, body, **kind)
         assert status == 200
-        saved = json.loads(reply)['steps'][1]['samples']
+        saved = json.loads(reply)['steps'][1]['items']
         assert [s['cutoffs'] for s in saved] == [[7.6, 8.5], None]
         call('POST', path.replace('s1', 's2'), '{"lower": 0, "upper": 0}', **kind)
         assert call('POST', '/api/apply/intensityFilter', '{}', **kind)[0] == 200
@@ -352,10 +352,10 @@ def test_region_edits_undo_and_status(roi_session):
     session.edit_regions('s1', {'action': 'shapes', 'shapes': []})
     session.edit_regions('s1', {'action': 'undo'})
     assert len(session.regions('s1')['shapes']) == 1
-    assert step()['samples'][0]['edited']
+    assert step()['items'][0]['edited']
     session.edit_regions('s1', {'action': 'save'})
     session.edit_regions('s2', {'action': 'save'})  # reviewed, nothing drawn
-    assert [s['saved'] for s in step()['samples']] == [True, True]
+    assert [s['saved'] for s in step()['items']] == [True, True]
     report = yaml.safe_load(open(session.report_path))
     assert report['selectROIs'] == {'Manual ROI Selections (neg.)': {'s1': square}}
     assert report['setContrast'] == {'DNA1': [1.0, 2.0]}
@@ -465,3 +465,96 @@ def test_cycle_correlation_counts(session):
     assert out['Sample'].value_counts().to_dict() == expected
     assert result == {'before': 6000, 'after': sum(expected.values())}
     assert expected['s1'] < 3000
+
+
+# --------------------------------------------------------------------------
+# outlier pruning
+
+@pytest.fixture
+def prune_session(session):
+    rng = np.random.default_rng(2)
+    data = pd.read_parquet(session.checkpoint('selectROIs'))
+    for marker in ('CD8', 'CD20'):
+        data[marker] = rng.lognormal(6, 1, len(data)).round(1)  # with ties
+    markers = pd.read_csv(session.config.inDir / 'markers.csv')
+    markers = pd.concat([markers, pd.DataFrame({
+        'channel_number': [3, 4], 'cycle_number': [1, 1],
+        'marker_name': ['CD8', 'CD20']})])
+    markers.to_csv(session.config.inDir / 'markers.csv', index=False)
+    data.to_parquet(session.checkpoint('areaFilter'))
+    data.to_parquet(session.checkpoint('cycleCorrelation'))
+    session = Session(session.config, session.config_path)
+    session.transform_cells()
+    return session
+
+
+def flagged(session):
+    choices = session._choices('pruneOutliers', session.abx_channels)
+    return session._outdated_markers(STEPS['pruneOutliers'], choices)
+
+
+def browser_percentile(values, p):
+    """The arithmetic of fromPercentile() in app.js."""
+    at = (len(values) - 1) * (p / 100)
+    i = int(at)
+    t = at - i
+    a, b = values[i], values[min(i + 1, len(values) - 1)]
+    return b - (b - a) * (1 - t) if t >= 0.5 else a + (b - a) * t
+
+
+def test_browser_percentile_matches_numpy():
+    rng = np.random.default_rng(0)
+    for _ in range(3000):
+        values = np.sort(rng.normal(size=rng.integers(1, 60)))
+        p = round(rng.uniform(0, 100), 3)
+        assert browser_percentile(values, p) == np.percentile(values, p)
+
+
+def test_pruning_preview_matches_module(prune_session):
+    session = prune_session
+    cutoffs = {'CD3': (1.5, 99.0), 'CD8': (0.0, 97.123), 'CD20': (3.0, 100.0)}
+    left = {}
+    for marker, (lower, upper) in cutoffs.items():
+        for sample in ('s1', 's2'):
+            raw = session.outliers(marker, sample)
+            n = len(raw) // 20
+            values = np.frombuffer(raw, '<f8', n)
+            assert (np.diff(values) >= 0).all()
+            if sample in left:  # sees the survivors of the previous marker
+                assert n == left[sample]
+            left[sample] = int((
+                (values >= browser_percentile(values, lower)) &
+                (values <= browser_percentile(values, upper))).sum())
+        session.set_cutoffs('pruneOutliers', marker, lower, upper)
+    result = session.apply('pruneOutliers')
+    out = pd.read_parquet(session.checkpoint('pruneOutliers'))
+    assert out['Sample'].value_counts().to_dict() == left
+    assert result == {'before': 6000, 'after': sum(left.values())}
+    assert out['CD3'].min() == 0 and out['CD3'].max() <= 1
+    plots = session.config.outDir / 'pruning' / 'plots'
+    assert len(list(plots.glob('*_raw.png'))) == 3
+    assert len(list(plots.glob('*_trimmed.png'))) == 3
+
+
+def test_later_markers_flagged_when_earlier_cutoffs_change(prune_session):
+    session = prune_session
+    for marker in ('CD3', 'CD8', 'CD20'):
+        session.set_cutoffs('pruneOutliers', marker, 0, 99)
+    assert flagged(session) == set()
+    session.set_cutoffs('pruneOutliers', 'CD8', 1, 99)
+    assert flagged(session) == {'CD20'}
+    session.set_cutoffs('pruneOutliers', 'CD20', 0, 99)  # looked at again
+    assert flagged(session) == set()
+    report = yaml.safe_load(open(session.report_path))['pruneOutliers']
+    assert list(report) == ['CD3', 'CD8', 'CD20']
+
+
+def test_facets_and_bad_percentiles(prune_session):
+    facets = prune_session.facets('CD3')
+    assert [plot['name'] for plot in facets['samples']] == ['s1', 's2']
+    assert len(facets['samples'][0]['density']) % facets['columns'] == 0
+    for lower, upper in ((5, 5), (-1, 50), (0, 101)):
+        with pytest.raises(UserError):
+            prune_session.set_cutoffs('pruneOutliers', 'CD3', lower, upper)
+    with pytest.raises(UserError):
+        prune_session.set_cutoffs('pruneOutliers', 'nope', 0, 100)

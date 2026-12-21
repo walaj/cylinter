@@ -42,7 +42,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 ## Testing
 
 - Unit tests: `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests`
-  (66 tests; new helpers are checked against reference implementations of
+  (70 tests; new helpers are checked against reference implementations of
   the code they replaced).
 - Regression harness: `tests/regression/` (see its README). It runs one
   module at a time with `napari.Viewer` mocked and thresholds pre-seeded in
@@ -84,16 +84,25 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
   frequencyStats, curateThumbnails.
 - User choices persist in `outDir/cylinter_report.yml`.
 - `cylinter/web/` — browser interface for selectROIs, intensityFilter,
-  areaFilter and cycleCorrelation (branch `web-ui`). Run
+  areaFilter, cycleCorrelation and pruneOutliers (branch `web-ui`). Run
   `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
   nothing has been run yet. Continue with
-  `cylinter --module logTransform config.yml`.
+  `cylinter --module metaQC config.yml`.
   - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
     selections. `server.py`: stdlib HTTP, localhost only. `static/`: plain
     JS and WebGL2, no build step.
   - Filtering is done by `apply_roi_selections`, `apply_intensity_cutoffs`,
-    `apply_area_cutoffs` and `apply_cycle_cutoffs`, which the napari modules
-    also call. Keep it that way.
+    `apply_area_cutoffs`, `apply_cycle_cutoffs` and `apply_pruning`, which
+    the napari modules also call. Keep it that way.
+  - pruneOutliers is reviewed marker by marker, not sample by sample
+    (`items` in the state). A marker shows the cells that survive the saved
+    cutoffs of the markers before it; `web_state.json` keeps those cutoffs
+    (`pruned_before`) to flag markers to check again. logTransform is not
+    interactive and runs after cycleCorrelation, or at start-up.
+  - Hotkeys: put the letter in `aria-keyshortcuts` on a button or checkbox;
+    `app.js` clicks it and the CSS shows the letter on buttons.
+  - `fromPercentile` in `app.js` repeats numpy's percentile arithmetic so
+    that live counts are exact; a test compares the formula with numpy.
   - Region edits are drafts on the server until saved. They are stored where
     napari keeps them: shapes in the report, artifact masks in
     `outDir/ROIs/masks/classical/*.pkl`. Only `classical` detection is
