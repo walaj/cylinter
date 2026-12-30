@@ -34,14 +34,14 @@ This fork tracks [labsyspharm/cylinter](https://github.com/labsyspharm/cylinter)
 * Older configuration files (without `xCoordinateCol`, `yCoordinateCol`,
   `pixelSize`) still load.
 
-## Browser interface (branch `web-ui`)
+## Browser interface
 
 The same pipeline, driven from a web page instead of napari windows. It runs
 on your own machine, reads your images where they are, and listens on
 localhost only.
 
 ```bash
-git clone -b web-ui https://github.com/walaj/cylinter && cd cylinter
+git clone https://github.com/walaj/cylinter && cd cylinter
 python3.12 -m venv .venv && .venv/bin/pip install -e .   # Python 3.11-3.13
 .venv/bin/cylinter-web my_config.yml                     # opens http://localhost:8765
 ```

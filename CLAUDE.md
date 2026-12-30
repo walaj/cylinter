@@ -12,8 +12,10 @@ less memory, run faster, and tolerate missing `seg/` and `mask/` inputs —
 
 ## Branches
 
-- `master` — the only branch: upstream master (v0.0.57, `cc3fec2`) plus
-  this fork's commits.
+- `master` — the main branch: upstream master (v0.0.57, `cc3fec2`) plus
+  this fork's commits, including the browser interface (`cylinter/web/`).
+- `web-ui` — where the browser interface was developed; merged into
+  `master` (fast-forward, `f6fb165`) in Dec 2026. Work on `master` now.
 - Add the upstream remote on a fresh clone:
   `git remote add upstream https://github.com/labsyspharm/cylinter.git`
 - `origin` is an HTTPS URL; if no HTTPS credential is stored, push over SSH:
@@ -87,7 +89,7 @@ Run the tool: `.venv/bin/cylinter cylinter_config.yml` (optionally
 - User choices persist in `outDir/cylinter_report.yml`.
 - `cylinter/web/` — browser interface for selectROIs, intensityFilter,
   areaFilter, cycleCorrelation, pruneOutliers, metaQC, setContrast, gating and
-  clustering, and for the results of the last three modules (branch `web-ui`). Run
+  clustering, and for the results of the last three modules. Run
   `.venv/bin/python -m cylinter.web config.yml`; it runs aggregateData if
   nothing has been run yet.
   - `session.py`: data, choices, checkpoints. `regions.py`: ROI and artifact
