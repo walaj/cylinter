@@ -34,6 +34,26 @@ This fork tracks [labsyspharm/cylinter](https://github.com/labsyspharm/cylinter)
 * Older configuration files (without `xCoordinateCol`, `yCoordinateCol`,
   `pixelSize`) still load.
 
+## Browser interface (branch `web-ui`)
+
+The same pipeline, driven from a web page instead of napari windows. It runs
+on your own machine, reads your images where they are, and listens on
+localhost only.
+
+```bash
+git clone -b web-ui https://github.com/walaj/cylinter && cd cylinter
+python3.12 -m venv .venv && .venv/bin/pip install -e .   # Python 3.11-3.13
+.venv/bin/cylinter-web my_config.yml                     # opens http://localhost:8765
+```
+
+For `my_config.yml`, copy `examples/exemplar-001_mcmicro.yml` and set `inDir`
+(your input folder, e.g. MCMICRO output; see below) and `outDir` (anywhere
+writable). The input folder needs a `markers.csv` with columns
+`channel_number,cycle_number,marker_name`, where `marker_name` matches the
+column headers of the quantification table exactly. Choices are saved in
+`outDir`, so stop with Ctrl+C and run the same command to continue. Options:
+`--port <n>`, `--no-browser`.
+
 ## Running on MCMICRO output
 
 CyLinter reads a whole-slide [MCMICRO](https://mcmicro.org) results folder
